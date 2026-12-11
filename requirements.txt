@@ -3,3 +3,6 @@ requests
 # прокси: SOCKS для запросов к @mrkt (requests) и для подключения к Telegram (Telethon)
 pysocks
 python-socks[asyncio]
+# Telegram-бот
+aiogram>=3.13,<4
+aiohttp-socks

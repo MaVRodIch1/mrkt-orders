@@ -10,8 +10,9 @@ Command line for @mrkt buy orders:
     python -m mrkt_orders place orders.json
     python -m mrkt_orders list
     python -m mrkt_orders cancel <id> [<id> ...] | --all
-    python -m mrkt_orders setup        # API keys, Telegram login, proxy
-    python -m mrkt_orders              # no command: interactive menu
+    python -m mrkt_orders setup        # API keys, bot token, Telegram login, proxy
+    python -m mrkt_orders              # no command: the Telegram bot
+    python -m mrkt_orders menu         # console menu instead of the bot
 
 Session and API keys: --session / MRKT_SESSION, --api-id / API_ID,
 --api-hash / API_HASH, --proxy / MRKT_PROXY (also read from .env).
@@ -325,7 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
         .set_defaults(fn=cmd_autobid)
 
     sub.add_parser("setup", help="настройка: API-ключи, вход в Telegram, прокси")
-    sub.add_parser("menu", help="интерактивное меню (то же, что запуск без команды)")
+    sub.add_parser("bot", help="Telegram-бот (то же, что запуск без команды)")
+    sub.add_parser("menu", help="консольное меню вместо бота")
     return ap
 
 
@@ -342,7 +344,11 @@ def main(argv=None):
     _utf8_console()
     config.load_dotenv()
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv == ["menu"]:
+    if not argv or argv == ["bot"]:
+        from .tgbot import run as run_bot
+        run_bot()
+        return
+    if argv == ["menu"]:
         from .menu import run
         run()
         return
@@ -351,7 +357,7 @@ def main(argv=None):
         from .wizard import full_setup
         full_setup()
         return
-    if args.cmd == "menu":
+    if args.cmd in ("menu", "bot"):
         return
     cl = _connect(args)
     args.fn(cl, args)

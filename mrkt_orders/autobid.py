@@ -22,7 +22,7 @@ from . import config
 from .client import MrktClient, from_nano, to_nano
 
 FILE = config.ROOT / "autobid.json"
-DEFAULTS = {"interval": 15, "step": 0.01, "items": []}
+DEFAULTS = {"interval": 15, "step": 0.01, "items": [], "running": False, "notify": "all"}
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
@@ -80,7 +80,7 @@ def describe(item: dict) -> str:
 
 # ── one pass ─────────────────────────────────────────────────────────────────
 
-def _log(msg: str):
+def _log(msg: str, kind: str = "info"):
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
@@ -107,9 +107,12 @@ def target_price(item: dict, foreign_best: int | None, step: int, min_price: int
 
 
 class AutoBid:
-    def __init__(self, cl: MrktClient, cfg: dict):
+    """notify(text, kind): kind is "move" (price change), "buy", "error" or "info"."""
+
+    def __init__(self, cl: MrktClient, cfg: dict, notify=None):
         self.cl = cl
         self.cfg = cfg
+        self.log = notify or _log
         self.step = to_nano(cfg.get("step") or 0.01)
         limits = {}
         try:
@@ -121,21 +124,25 @@ class AutoBid:
 
     def tick(self):
         mine = {o.get("id"): o for o in self.cl.my_orders(limit=100)}
-        for item in self.cfg["items"]:
-            if not item.get("enabled"):
+        for item in list(self.cfg["items"]):
+            if not item.get("enabled") or item not in self.cfg["items"]:
                 continue
             try:
                 self.handle(item, mine)
             except RuntimeError as e:
-                _log(f"❌ {title(item)}: {e}")
+                self.log(f"❌ {title(item)}: {e}", "error")
             time.sleep(1)
         save(self.cfg)
 
     def handle(self, item: dict, mine: dict):
         # Progress from our orders: what each of them has bought so far.
+        before = bought(item)
         for oid in list(item["orders"]):
             if oid in mine:
                 item["orders"][oid] = int(mine[oid].get("completedQuantity") or 0)
+        if bought(item) > before:
+            self.log(f"🛒 {title(item)}: куплено +{bought(item) - before} "
+                     f"(всего {bought(item)}/{item['qty']})", "buy")
         cur = mine.get(item.get("current"))
         if cur is not None and not MrktClient.is_active(cur):
             cur = None
@@ -146,7 +153,11 @@ class AutoBid:
         if left <= 0:
             if cur is not None:
                 self.cancel(item, cur, "всё куплено")
+            if not item.get("done_notified"):
+                item["done_notified"] = True
+                self.log(f"🏁 {title(item)}: куплено всё ({item['qty']} шт.)", "buy")
             return
+        item.pop("done_notified", None)
         if self.max_qty:
             left = min(left, self.max_qty)
 
@@ -166,21 +177,21 @@ class AutoBid:
                 return
             old = int(cur.get("priceMaxNanoTONs") or 0)
             arrow = "⬆" if price > old else "⬇" if price < old else "↻"
-            _log(f"{arrow} {title(item)}: {_ton(old)} → {_ton(price)} ({why})")
+            self.log(f"{arrow} {title(item)}: {_ton(old)} → {_ton(price)} ({why})", "move")
             if not self.cancel(item, cur, None):
                 return
         else:
-            _log(f"➕ {title(item)}: ставлю {left} шт. по {_ton(price)} ({why})")
+            self.log(f"➕ {title(item)}: ставлю {left} шт. по {_ton(price)} ({why})", "move")
         self.create(item, price, left)
 
     def cancel(self, item, order, reason) -> bool:
         try:
             self.cl.cancel_order(order["id"])
         except RuntimeError as e:
-            _log(f"❌ {title(item)}: не снял старый ордер: {e}")
+            self.log(f"❌ {title(item)}: не снял старый ордер: {e}", "error")
             return False
         if reason:
-            _log(f"🗑 {title(item)}: ордер снят — {reason}")
+            self.log(f"🗑 {title(item)}: ордер снят — {reason}", "info")
         item["current"] = None
         return True
 
@@ -192,7 +203,7 @@ class AutoBid:
         except RuntimeError as e:
             hint = (" — на балансе не хватает TON" if "INSUFFICIENT_ORDER_CREATOR_BALANCE"
                     in str(e) else "")
-            _log(f"❌ {title(item)}: ордер не поставлен: {e}{hint}")
+            self.log(f"❌ {title(item)}: ордер не поставлен: {e}{hint}", "error")
             return
         oid = res.get("id") if isinstance(res, dict) else None
         if not oid:
@@ -205,7 +216,7 @@ class AutoBid:
         if oid:
             item["current"] = oid
             item["orders"].setdefault(oid, 0)
-        _log(f"✅ {title(item)}: стоит {qty} шт. по {_ton(price)}")
+        self.log(f"✅ {title(item)}: стоит {qty} шт. по {_ton(price)}", "move")
 
 
 def run(cl: MrktClient):
@@ -245,3 +256,7 @@ def run(cl: MrktClient):
                         bot.cancel(i, o, "остановка")
                     i["current"] = None
         save(cfg)
+
+
+def has_work(cfg: dict) -> bool:
+    return any(i.get("enabled") and bought(i) < int(i["qty"]) for i in cfg["items"])

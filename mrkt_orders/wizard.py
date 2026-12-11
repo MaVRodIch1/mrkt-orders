@@ -127,6 +127,39 @@ def full_setup():
     """`setup` command / settings menu: walk through everything, keeping what is there."""
     setup_api_keys(force=bool(os.getenv("API_ID") and os.getenv("API_HASH"))
                    and _yes("API-ключи уже сохранены. Ввести заново?"))
+    setup_bot_token(force=bool(os.getenv("BOT_TOKEN")) and _yes("Токен бота уже сохранён. Ввести новый?"))
     setup_proxy(force=_yes("Настроить прокси?"))
     has = config.session_exists(config.resolve_session(os.getenv("MRKT_SESSION")))
     setup_session(force=has and _yes("Войти в другой аккаунт?"))
+
+
+BOT_HELP = """
+Нужен токен Telegram-бота, через которого ты будешь управлять программой:
+  1. Открой @BotFather в Telegram и отправь /newbot.
+  2. Придумай боту имя и username (должен заканчиваться на bot).
+  3. BotFather пришлёт токен вида 1234567890:AAE...  — скопируй его сюда.
+"""
+
+
+def setup_bot_token(force: bool = False):
+    if not force and os.getenv("BOT_TOKEN"):
+        return
+    print(BOT_HELP)
+    while True:
+        token = _ask("Токен бота").replace(" ", "")
+        if re.fullmatch(r"\d{5,}:[\w-]{30,}", token):
+            break
+        print("❌ Не похоже на токен: должно быть число, двоеточие и длинная строка.")
+    config.save_env({"BOT_TOKEN": token})
+    print("✅ Токен сохранён\n")
+
+
+def ensure_bot_ready():
+    """Console part of the bot setup; the trading account is added from the bot."""
+    first = not config.ENV_FILE.exists()
+    if first:
+        print("👋 Первый запуск — пара вопросов здесь, остальное настроишь в боте.")
+    setup_api_keys()
+    setup_bot_token()
+    if first:
+        setup_proxy(force=_yes("Нужен прокси (если Telegram у тебя не открывается напрямую)?", False))

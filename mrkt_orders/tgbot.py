@@ -1,0 +1,1446 @@
+"""
+Telegram bot: the whole program behind buttons.
+
+Only owners (ADMIN_IDS in .env) can use it. The first owner claims the bot with a
+one-time PIN printed in the console. The trading account is added from the bot:
+phone number -> login code on an inline keypad (a code sent as a chat message is
+burnt by Telegram) -> 2FA password, or by uploading a Telethon .session file.
+"""
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart, Filter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (BotCommand, CallbackQuery, ErrorEvent, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+from telethon import errors as tg_errors
+
+from . import autobid, config
+from .cli import attr_names, connect, floor_of
+from .client import MrktClient, from_nano, normalize_proxy, to_nano
+from .tg import _client, session_user
+
+log = logging.getLogger("mrkt_orders.bot")
+ACCOUNTS_FILE = config.SESSIONS_DIR / "accounts.json"
+PER_PAGE = 24
+
+
+class NoAccount(Exception):
+    pass
+
+
+class St(StatesGroup):
+    pick = State()        # choosing from a list; text = search
+    value = State()       # typing a number / text for a field
+    phone = State()       # login: phone number
+    code = State()        # login: keypad
+    password = State()    # login: 2FA password
+    upload = State()      # waiting for a .session file
+
+
+class Locked:
+    """MrktClient shared by the auto-outbid thread and button handlers: one call at a time."""
+
+    def __init__(self, cl: MrktClient):
+        self._cl = cl
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        attr = getattr(self._cl, name)
+        if not callable(attr):
+            return attr
+
+        def call(*a, **kw):
+            with self._lock:
+                return attr(*a, **kw)
+        return call
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def esc(s) -> str:
+    return html.escape(str(s))
+
+
+def ton(nano) -> str:
+    return autobid._ton(nano)
+
+
+def num(x) -> str:
+    return f"{float(x):g}"
+
+
+def kb(*rows) -> InlineKeyboardMarkup:
+    """kb([("text", "data"), ...], ...) -> inline keyboard."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows if row])
+
+
+BACK = [("« Меню", "m")]
+
+
+def load_accounts() -> dict:
+    try:
+        return json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_account(path: Path, me):
+    acc = load_accounts()
+    name = " ".join(x for x in (me.first_name, me.last_name) if x) or "без имени"
+    acc[path.name] = name + (f" (@{me.username})" if me.username else "") + f" · id {me.id}"
+    config.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    ACCOUNTS_FILE.write_text(json.dumps(acc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def session_files() -> list[Path]:
+    if not config.SESSIONS_DIR.exists():
+        return []
+    return sorted(config.SESSIONS_DIR.glob("*.session"))
+
+
+def current_session() -> Path | None:
+    p = config.resolve_session(os.getenv("MRKT_SESSION"))
+    if not p:
+        return None
+    p = Path(p)
+    if not p.suffix:
+        p = p.with_suffix(".session")
+    return p if p.exists() else None
+
+
+def account_label(path: Path | None) -> str:
+    if not path:
+        return "не добавлен"
+    return load_accounts().get(path.name) or path.stem
+
+
+def same_attrs(o: dict, spec: dict) -> bool:
+    return autobid._same_attrs(o, spec)
+
+
+def foreign_orders(book: list, spec: dict) -> list:
+    return [o for o in book if same_attrs(o, spec) and not o.get("isMine")
+            and MrktClient.is_active(o)]
+
+
+def order_left(o: dict) -> int:
+    return int(o.get("totalQuantity") or 0) - int(o.get("completedQuantity") or 0)
+
+
+# ── app state ────────────────────────────────────────────────────────────────
+
+class App:
+    def __init__(self, bot: Bot):
+        self.bot = bot
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.cl = None
+        self._cl_lock = asyncio.Lock()
+        self.collections = None
+        self.attr_cache: dict = {}
+        self.limits: dict | None = None
+        self.cfg = autobid.load()
+        self.task: asyncio.Task | None = None
+        self.stop_event = asyncio.Event()
+        self.login: dict | None = None
+        self.pin: str | None = None
+        self._sent: dict = {}
+
+    # owners
+    @staticmethod
+    def admins() -> set[int]:
+        return {int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))}
+
+    def add_admin(self, uid: int):
+        ids = self.admins() | {uid}
+        config.save_env({"ADMIN_IDS": ",".join(str(i) for i in sorted(ids))})
+
+    # @mrkt client
+    async def client(self):
+        async with self._cl_lock:
+            if self.cl is None:
+                sess = current_session()
+                if not sess:
+                    raise NoAccount()
+                raw = await asyncio.to_thread(connect, str(sess), os.getenv("API_ID"),
+                                              os.getenv("API_HASH"), os.getenv("MRKT_PROXY"))
+                self.cl = Locked(raw)
+            return self.cl
+
+    async def call(self, name: str, *a, **kw):
+        cl = await self.client()
+        return await asyncio.to_thread(getattr(cl, name), *a, **kw)
+
+    def reset_client(self):
+        self.cl = None
+        self.collections = None
+        self.attr_cache = {}
+        self.limits = None
+
+    async def get_collections(self) -> list:
+        if self.collections is None:
+            data = await self.call("collections") or []
+            self.collections = sorted((c for c in data if isinstance(c, dict) and c.get("name")),
+                                      key=lambda c: str(c.get("title") or c["name"]).lower())
+        return self.collections
+
+    async def get_attrs(self, collection: str, kind: str) -> list[str]:
+        key = (collection, kind)
+        if key not in self.attr_cache:
+            method, field = {"model": ("models", "modelName"),
+                             "backdrop": ("backdrops", "backdropName"),
+                             "symbol": ("symbols", "symbolName")}[kind]
+            self.attr_cache[key] = attr_names(await self.call(method, collection), field)
+        return self.attr_cache[key]
+
+    async def get_limits(self) -> dict:
+        if self.limits is None:
+            try:
+                self.limits = await self.call("configs") or {}
+            except RuntimeError:
+                self.limits = {}
+        return self.limits
+
+    # messages to owners
+    async def send_all(self, text: str, markup=None):
+        for uid in self.admins():
+            try:
+                await self.bot.send_message(uid, text, reply_markup=markup)
+            except Exception as e:
+                log.warning("send to %s failed: %s", uid, e)
+
+    def notify(self, text: str, kind: str):
+        """Called from the auto-outbid thread."""
+        mode = self.cfg.get("notify", "all")
+        if mode == "buys" and kind in ("move", "info"):
+            return
+        if mode == "off" and kind != "buy":
+            return
+        if kind == "error":
+            # The same error every 15 s (e.g. no balance) — at most once per 10 min.
+            now = time.time()
+            if now - self._sent.get(text, 0) < 600:
+                return
+            self._sent[text] = now
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self.send_all(esc(text)), self.loop)
+
+    # auto-outbid
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    async def start_autobid(self, resumed=False) -> str | None:
+        if self.running:
+            return None
+        if not autobid.has_work(self.cfg):
+            return "Нет включённых позиций с некупленным количеством."
+        try:
+            await self.client()
+        except NoAccount:
+            return "Сначала добавь торгующий аккаунт."
+        self.stop_event = asyncio.Event()
+        self.cfg["running"] = True
+        autobid.save(self.cfg)
+        self.task = asyncio.create_task(self._autobid_loop())
+        if resumed:
+            await self.send_all("🤖 Авто-перебив снова запущен после перезапуска бота.")
+        return None
+
+    async def _autobid_loop(self):
+        try:
+            cl = await self.client()
+            bot = await asyncio.to_thread(autobid.AutoBid, cl, self.cfg, self.notify)
+            while not self.stop_event.is_set():
+                try:
+                    await asyncio.to_thread(bot.tick)
+                except RuntimeError as e:
+                    self.notify(f"❌ {e}", "error")
+                if not autobid.has_work(self.cfg):
+                    self.cfg["running"] = False
+                    autobid.save(self.cfg)
+                    await self.send_all("🏁 Авто-перебив: всё куплено, остановлен.")
+                    return
+                try:
+                    await asyncio.wait_for(self.stop_event.wait(),
+                                           timeout=max(3, int(self.cfg.get("interval") or 15)))
+                except asyncio.TimeoutError:
+                    pass
+        except Exception as e:
+            log.exception("autobid loop")
+            self.cfg["running"] = False
+            autobid.save(self.cfg)
+            await self.send_all(f"❌ Авто-перебив остановлен из-за ошибки: {esc(e)}")
+
+    async def stop_autobid(self, cancel_orders: bool) -> int:
+        """Stop after the current pass; optionally cancel the orders it placed."""
+        self.stop_event.set()
+        if self.task:
+            try:
+                await self.task
+            except Exception:
+                pass
+        self.task = None
+        self.cfg["running"] = False
+        cancelled = 0
+        if cancel_orders:
+            mine = {o.get("id"): o for o in await self.call("my_orders", 100)}
+            for it in self.cfg["items"]:
+                o = mine.get(it.get("current"))
+                if o and MrktClient.is_active(o):
+                    try:
+                        await self.call("cancel_order", o["id"])
+                        cancelled += 1
+                    except RuntimeError as e:
+                        await self.send_all(f"❌ {esc(autobid.title(it))}: {esc(e)}")
+                it["current"] = None
+        autobid.save(self.cfg)
+        return cancelled
+
+    async def cancel_item_order(self, it: dict):
+        if not it.get("current"):
+            return
+        try:
+            mine = {o.get("id"): o for o in await self.call("my_orders", 100)}
+            o = mine.get(it["current"])
+            if o and MrktClient.is_active(o):
+                await self.call("cancel_order", o["id"])
+        except (RuntimeError, NoAccount):
+            pass
+        it["current"] = None
+
+
+# ── screens ──────────────────────────────────────────────────────────────────
+
+async def show(event, state: FSMContext, text: str, markup=None):
+    """Callback: edit the panel in place. Message: delete it, re-send the panel below."""
+    if isinstance(event, CallbackQuery):
+        msg = event.message
+        try:
+            await msg.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e):
+                msg = await msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    else:
+        data = await state.get_data()
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        old = data.get("panel")
+        if old:
+            try:
+                await event.bot.delete_message(old[0], old[1])
+            except Exception:
+                pass
+        msg = await event.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    await state.update_data(panel=(msg.chat.id, msg.message_id))
+
+
+async def need_account(event, state):
+    await show(event, state, "👤 Сначала добавь аккаунт, с которого будут ставиться ордера.",
+               kb([("👤 Аккаунты", "acc")], BACK))
+
+
+async def main_screen(event, state: FSMContext, app: App, note: str = ""):
+    await state.set_state(None)
+    sess = current_session()
+    auto = "▶ работает" if app.running else "⏹ остановлен"
+    text = (f"{note}\n\n" if note else "") + (
+        "🏪 <b>Ордера @mrkt</b>\n\n"
+        f"👤 Аккаунт: <b>{esc(account_label(sess))}</b>\n"
+        f"🤖 Авто-перебив: {auto}, позиций {len(app.cfg['items'])}")
+    rows = [[("💰 Баланс", "bal"), ("📋 Мои ордера", "ord")],
+            [("➕ Новый ордер", "new"), ("📊 Цены", "px")],
+            [("🤖 Авто-перебив", "ab")],
+            [("👤 Аккаунты", "acc"), ("⚙️ Настройки", "set")]]
+    if not sess:
+        rows.insert(0, [("👤 Добавить торгующий аккаунт", "acc:login")])
+    await show(event, state, text, kb(*rows))
+
+
+# picker
+
+async def start_pick(event, state, kind: str, title: str, options: list, optional: bool):
+    await state.update_data(pick={"kind": kind, "title": title, "opts": options,
+                                  "shown": list(range(len(options))), "page": 0,
+                                  "optional": optional, "q": ""})
+    await state.set_state(St.pick)
+    await render_pick(event, state)
+
+
+async def render_pick(event, state):
+    p = (await state.get_data())["pick"]
+    shown, page = p["shown"], p["page"]
+    pages = max(1, (len(shown) + PER_PAGE - 1) // PER_PAGE)
+    page = min(page, pages - 1)
+    chunk = shown[page * PER_PAGE:(page + 1) * PER_PAGE]
+    rows = []
+    for i in range(0, len(chunk), 2):
+        rows.append([(p["opts"][j][1][:60], f"pk:{j}") for j in chunk[i:i + 2]])
+    nav = []
+    if pages > 1:
+        nav = [("◀", f"pkpg:{(page - 1) % pages}"), (f"{page + 1}/{pages}", "noop"),
+               ("▶", f"pkpg:{(page + 1) % pages}")]
+    extra = [("Любой", "pk:any")] if p["optional"] else []
+    text = f"<b>{esc(p['title'])}</b>\nВыбери кнопкой или напиши часть названия для поиска."
+    if p["q"]:
+        text += f"\n🔎 «{esc(p['q'])}»: найдено {len(shown)}"
+        extra.append(("✖ Сбросить поиск", "pkq"))
+    if not shown:
+        text += "\nНичего не нашлось."
+    await show(event, state, text, kb(*rows, nav, extra, [("✖ Отмена", "m")]))
+
+
+async def picked(event, state, app: App, value):
+    data = await state.get_data()
+    kind = data["pick"]["kind"]
+    spec = dict(data.get("spec") or {})
+    if kind == "coll":
+        spec = {"collection": value}
+    else:
+        spec[kind] = value
+    await state.update_data(spec=spec)
+    await state.set_state(None)
+    await attrs_screen(event, state, app)
+
+
+async def attrs_screen(event, state, app: App):
+    data = await state.get_data()
+    spec, flow = data["spec"], data["flow"]
+    coll = next((c for c in (app.collections or []) if c["name"] == spec["collection"]), {})
+    floor = floor_of(coll) if coll else None
+    text = (f"📌 <b>{esc(coll.get('title') or spec['collection'])}</b>"
+            f"{'  · floor ' + ton(floor) if floor else ''}\n\n"
+            "Модель, фон и символ можно уточнить или оставить «любые».")
+    title = {"order": "Новый ордер", "auto": "Позиция авто-перебива", "price": "Цены"}[flow]
+    rows = [[(f"Модель: {spec.get('model') or 'любая'}", "at:model")],
+            [(f"Фон: {spec.get('backdrop') or 'любой'}", "at:backdrop")],
+            [(f"Символ: {spec.get('symbol') or 'любой'}", "at:symbol")],
+            [("✅ Дальше", "at:ok"), ("✖ Отмена", "m")]]
+    await show(event, state, f"<b>{title}</b>\n{text}", kb(*rows))
+
+
+async def book_screen(event, state, app: App):
+    spec = (await state.get_data())["spec"]
+    book = await app.call("orders", spec["collection"], spec.get("model"),
+                          spec.get("backdrop"), spec.get("symbol"))
+    rows = [o for o in book if same_attrs(o, spec) and MrktClient.is_active(o)][:15]
+    lines = [f"📊 <b>{esc(autobid.title(spec))}</b>",
+             "Ордера на покупку, точные суммы (в приложении они округлены вниз):", ""]
+    for n, o in enumerate(rows, 1):
+        tag = " — <b>твой</b>" if o.get("isMine") else ""
+        lock = " · без трансферлока" if o.get("isTransferable") else ""
+        lines.append(f"{n}. <code>{ton(o['priceMaxNanoTONs'])}</code> × {order_left(o)}{lock}{tag}")
+    if not rows:
+        lines.append("Ордеров нет.")
+    await show(event, state, "\n".join(lines),
+               kb([("🔄 Обновить", "bk:r")],
+                  [("➕ Ордер на шаг выше", "bk:order"), ("🤖 В авто-перебив", "bk:auto")],
+                  BACK))
+
+
+# manual order form
+
+async def order_form(event, state, app: App, refresh_book=False):
+    data = await state.get_data()
+    spec, form = data["spec"], dict(data.get("form") or {})
+    if refresh_book or "best" not in form:
+        book = await app.call("orders", spec["collection"], spec.get("model"),
+                              spec.get("backdrop"), spec.get("symbol"))
+        f = foreign_orders(book, spec)
+        form["best"] = max((int(o["priceMaxNanoTONs"]) for o in f), default=None)
+        if form.get("price") is None and form["best"] is not None:
+            form["price"] = from_nano(form["best"] + to_nano(app.cfg.get("step") or 0.01))
+        form.setdefault("qty", 1)
+        form.setdefault("transferable", False)
+        await state.update_data(form=form)
+    best = form["best"]
+    price, qty = form.get("price"), form["qty"]
+    total = f"{num(price * qty)} TON" if price else "—"
+    text = (f"➕ <b>Новый ордер</b>\n📌 {esc(autobid.title(spec))}\n\n"
+            f"Лучший чужой ордер: <b>{ton(best) if best else 'нет'}</b>\n"
+            f"Цена за 1: <b>{num(price) + ' TON' if price else 'не задана'}</b>\n"
+            f"Количество: <b>{qty}</b>\n"
+            f"Подарки: <b>{'Без трансферлока' if form['transferable'] else 'Любые'}</b>\n"
+            f"Заблокируется на балансе: <b>{total}</b>")
+    rows = [[("💲 Цена", "of:price"), ("🔢 Количество", "of:qty")],
+            [(f"🔁 {'Без трансферлока' if form['transferable'] else 'Любые'}", "of:mode")]]
+    if best is not None:
+        rows.append([(f"⬆ На шаг выше топа ({ton(best + to_nano(app.cfg.get('step') or 0.01))})",
+                      "of:top")])
+    rows.append([(f"✅ Поставить за {total}" if price else "✅ Поставить", "of:go"),
+                 ("✖ Отмена", "m")])
+    await show(event, state, text, kb(*rows))
+
+
+# auto-outbid screens
+
+def ab_item(app: App, iid: str) -> dict | None:
+    return next((i for i in app.cfg["items"] if i.get("id") == iid), None)
+
+
+async def ab_screen(event, state, app: App, note=""):
+    await state.set_state(None)
+    cfg = app.cfg
+    notify = {"all": "все", "buys": "покупки и ошибки", "off": "только покупки"}[cfg.get("notify", "all")]
+    lines = [(note + "\n") if note else "",
+             f"🤖 <b>Авто-перебив</b> — {'▶ работает' if app.running else '⏹ остановлен'}",
+             f"Шаг {num(cfg['step'])} TON · проверка каждые {cfg['interval']} с · уведомления: {notify}",
+             "", "Держит каждый ордер на шаг выше лучшего чужого — и поднимает, и опускает."]
+    rows = []
+    for n, it in enumerate(cfg["items"], 1):
+        lines.append(f"{n}. {esc(autobid.describe(it))}")
+        rows.append([(f"{n}. {autobid.title(it)}"[:60], f"ab:i:{it['id']}")])
+    if not cfg["items"]:
+        lines.append("Позиций пока нет.")
+    rows.append([("➕ Добавить позицию", "ab:add")])
+    rows.append([("⏹ Остановить", "ab:stop")] if app.running else [("▶ Запустить", "ab:run")])
+    rows.append([("⚙️ Шаг, интервал, уведомления", "ab:set")])
+    rows.append(BACK)
+    await show(event, state, "\n".join(lines).strip(), kb(*rows))
+
+
+async def ab_new_form(event, state, app: App):
+    data = await state.get_data()
+    spec, f = data["spec"], dict(data.get("aform") or {})
+    if "best" not in f:
+        book = await app.call("orders", spec["collection"], spec.get("model"),
+                              spec.get("backdrop"), spec.get("symbol"))
+        f.update(best=max((int(o["priceMaxNanoTONs"]) for o in foreign_orders(book, spec)),
+                          default=None), qty=1, max=None, transferable=False, start=None)
+        await state.update_data(aform=f)
+    text = (f"🤖 <b>Новая позиция</b>\n📌 {esc(autobid.title(spec))}\n\n"
+            f"Лучший чужой ордер сейчас: <b>{ton(f['best']) if f['best'] else 'нет'}</b>\n\n"
+            f"Купить всего: <b>{f['qty']}</b>\n"
+            f"Максимальная цена: <b>{num(f['max']) + ' TON' if f['max'] else 'не задана'}</b>\n"
+            f"Подарки: <b>{'Без трансферлока' if f['transferable'] else 'Любые'}</b>\n"
+            f"Если чужих ордеров нет: <b>{num(f['start']) + ' TON' if f['start'] else 'минимальная цена @mrkt'}</b>")
+    rows = [[("🔢 Количество", "af:qty"), ("💲 Макс. цена", "af:max")],
+            [(f"🔁 {'Без трансферлока' if f['transferable'] else 'Любые'}", "af:mode"),
+             ("🏁 Без конкурентов", "af:start")],
+            [("✅ Добавить", "af:go"), ("✖ Отмена", "ab")]]
+    await show(event, state, text, kb(*rows))
+
+
+async def ab_item_screen(event, state, app: App, iid: str, note=""):
+    await state.set_state(None)
+    it = ab_item(app, iid)
+    if not it:
+        return await ab_screen(event, state, app, "Позиция не найдена.")
+    text = (f"{note}\n\n" if note else "") + (
+        f"🤖 <b>{esc(autobid.title(it))}</b>\n\n"
+        f"Куплено: <b>{autobid.bought(it)}/{it['qty']}</b>\n"
+        f"Максимальная цена: <b>{num(it['max'])} TON</b>\n"
+        f"Подарки: <b>{autobid.mode_label(it)}</b>\n"
+        f"Если чужих ордеров нет: <b>{num(it['start']) + ' TON' if it.get('start') else 'минимальная цена @mrkt'}</b>\n"
+        f"Состояние: <b>{'включена' if it.get('enabled') else 'выключена'}</b>"
+        f"{' · ордер выставлен' if it.get('current') else ''}")
+    rows = [[("🔢 Количество", f"ae:{iid}:qty"), ("💲 Макс. цена", f"ae:{iid}:max")],
+            [(f"🔁 {autobid.mode_label(it)}", f"ae:{iid}:mode"),
+             ("🏁 Без конкурентов", f"ae:{iid}:start")],
+            [("⏸ Выключить" if it.get("enabled") else "▶ Включить", f"ae:{iid}:toggle"),
+             ("♻️ Сбросить счётчик", f"ae:{iid}:reset")],
+            [("🗑 Удалить", f"ae:{iid}:del"), ("« Назад", "ab")]]
+    await show(event, state, text, kb(*rows))
+
+
+async def ask_value(event, state, field: str, prompt: str, back: str):
+    await state.update_data(field=field, back=back)
+    await state.set_state(St.value)
+    await show(event, state, prompt, kb([("✖ Отмена", back)]))
+
+
+# accounts
+
+async def acc_screen(event, state, app: App, note=""):
+    await state.set_state(None)
+    cur = current_session()
+    files = session_files()
+    lines = [(note + "\n") if note else "", "👤 <b>Аккаунты</b>",
+             "С активного аккаунта ставятся ордера; баланс TON нужен на его @mrkt.", ""]
+    rows = []
+    for n, f in enumerate(files):
+        mark = "✅ " if cur and f.resolve() == cur.resolve() else ""
+        rows.append([(f"{mark}{account_label(f)}"[:60], f"acc:s:{n}")])
+    if not files:
+        lines.append("Аккаунтов пока нет.")
+    rows += [[("📱 Войти по номеру", "acc:login")], [("📎 Загрузить .session", "acc:file")], BACK]
+    await show(event, state, "\n".join(lines).strip(), kb(*rows))
+
+
+def keypad(code: str) -> InlineKeyboardMarkup:
+    d = [(str(i), f"kp:{i}") for i in range(10)]
+    return kb(d[1:4], d[4:7], d[7:10], [("⌫", "kp:back"), d[0], ("✅ Готово", "kp:ok")],
+              [("✖ Отмена", "lg:cancel")])
+
+
+def code_text(code: str, note="") -> str:
+    shown = " ".join(code) + " _" * max(0, 5 - len(code))
+    return ((note + "\n\n") if note else "") + (
+        "🔐 Telegram прислал код входа (в чат «Telegram» на телефоне или ПК).\n"
+        "Набери его <b>кнопками ниже</b> — не отправляй сообщением: если код попадёт в чат, "
+        "Telegram его заблокирует.\n\n"
+        f"Код: <code>{shown}</code>")
+
+
+async def finish_login(event, state, app: App, path: Path, me):
+    save_account(path, me)
+    await switch_account(app, path)
+    await acc_screen(event, state, app, f"✅ Вошёл: <b>{esc(account_label(path))}</b>. "
+                                        "Аккаунт сделан активным.")
+
+
+async def switch_account(app: App, path: Path):
+    if app.running:
+        await app.stop_autobid(cancel_orders=False)
+        await app.send_all("⏹ Авто-перебив остановлен: сменился аккаунт.")
+    config.save_env({"MRKT_SESSION": path.relative_to(config.ROOT).as_posix()
+                     if path.is_relative_to(config.ROOT) else str(path)})
+    app.reset_client()
+
+
+async def drop_login(app: App, remove_file=True):
+    lg, app.login = app.login, None
+    if not lg:
+        return
+    try:
+        await lg["client"].disconnect()
+    except Exception:
+        pass
+    if remove_file and not lg.get("done"):
+        for p in (lg["path"], Path(str(lg["path"]) + "-journal")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+# ── handlers ─────────────────────────────────────────────────────────────────
+
+class IsAdmin(Filter):
+    async def __call__(self, event, app: App) -> bool:
+        return bool(event.from_user) and event.from_user.id in app.admins()
+
+
+def guest_router() -> Router:
+    r = Router()
+
+    @r.message(~IsAdmin())
+    async def guest(msg: Message, app: App, state: FSMContext):
+        if app.pin and (msg.text or "").strip() == app.pin:
+            app.add_admin(msg.from_user.id)
+            app.pin = None
+            print(f"✅ Владелец бота: {msg.from_user.full_name} (id {msg.from_user.id})")
+            await msg.answer("✅ Ты владелец бота.")
+            await main_screen(msg, state, app)
+            return
+        if app.pin:
+            await msg.answer("🔒 Отправь PIN-код, который показан в окне программы на компьютере.")
+        else:
+            await msg.answer("🔒 Это личный бот.")
+
+    @r.callback_query(~IsAdmin())
+    async def guest_cb(cb: CallbackQuery):
+        await cb.answer("Нет доступа", show_alert=True)
+
+    return r
+
+
+def admin_router() -> Router:
+    r = Router()
+    r.message.filter(IsAdmin())
+    r.callback_query.filter(IsAdmin())
+
+    # navigation
+    @r.message(CommandStart())
+    async def start(msg: Message, state: FSMContext, app: App):
+        await drop_login(app)
+        await state.clear()
+        await main_screen(msg, state, app)
+
+    @r.callback_query(F.data == "m")
+    async def menu(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await drop_login(app)
+        await main_screen(cb, state, app)
+
+    @r.callback_query(F.data == "noop")
+    async def noop(cb: CallbackQuery):
+        await cb.answer()
+
+    # balance
+    @r.callback_query(F.data == "bal")
+    async def balance(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳")
+        b = await app.call("balance") or {}
+        lines = ["💰 <b>Баланс @mrkt</b>", ""]
+        if isinstance(b, dict):
+            for k, v in b.items():
+                if isinstance(v, (int, float)) and ("nano" in k.lower()
+                                                    or k.lower().startswith(("hard", "ton"))):
+                    lines.append(f"{esc(k)}: <b>{from_nano(v):g} TON</b>")
+                else:
+                    lines.append(f"{esc(k)}: {esc(v)}")
+        else:
+            lines.append(esc(b))
+        await show(cb, state, "\n".join(lines), kb([("🔄 Обновить", "bal")], BACK))
+
+    # my orders
+    async def orders_screen(event, state, app: App, note=""):
+        active = [o for o in await app.call("my_orders", 100) if MrktClient.is_active(o)]
+        await state.update_data(my=[o["id"] for o in active[:20]])
+        lines = [(note + "\n") if note else "", f"📋 <b>Мои ордера</b> — активных {len(active)}", ""]
+        rows = []
+        for n, o in enumerate(active[:20], 1):
+            lock = " · без трансферлока" if o.get("isTransferable") else ""
+            lines.append(f"{n}. {esc(autobid.title({'collection': o.get('collectionName'), 'model': o.get('modelName'), 'backdrop': o.get('backdropName'), 'symbol': o.get('symbolName')}))}"
+                         f" — <code>{ton(o.get('priceMaxNanoTONs'))}</code>, "
+                         f"куплено {o.get('completedQuantity') or 0}/{o.get('totalQuantity')}{lock}")
+        if not active:
+            lines.append("Активных ордеров нет.")
+        btns = [(f"✖ {n}", f"oc:{n - 1}") for n in range(1, min(len(active), 20) + 1)]
+        rows += [btns[i:i + 5] for i in range(0, len(btns), 5)]
+        if active:
+            rows.append([("🗑 Снять все", "oc:all")])
+        rows += [[("🔄 Обновить", "ord")], BACK]
+        await show(event, state, "\n".join(lines).strip(), kb(*rows))
+
+    @r.callback_query(F.data == "ord")
+    async def my_orders(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳")
+        await orders_screen(cb, state, app)
+
+    @r.callback_query(F.data.startswith("oc:"))
+    async def cancel_order(cb: CallbackQuery, state: FSMContext, app: App):
+        arg = cb.data[3:]
+        ids = (await state.get_data()).get("my") or []
+        if arg == "all":
+            await show(cb, state, f"Снять все активные ордера ({len(ids)})?",
+                       kb([("🗑 Да, снять все", "oc:ally"), ("« Назад", "ord")]))
+            return await cb.answer()
+        await cb.answer("⏳")
+        targets = ids if arg == "ally" else ([ids[int(arg)]] if arg.isdigit() and int(arg) < len(ids) else [])
+        done, errs = 0, []
+        for oid in targets:
+            try:
+                await app.call("cancel_order", oid)
+                done += 1
+            except RuntimeError as e:
+                errs.append(str(e))
+        for it in app.cfg["items"]:
+            if it.get("current") in targets:
+                it["current"] = None
+        note = f"✅ Снято: {done}" + (f"\n❌ {esc(errs[0])}" if errs else "")
+        if app.running and done:
+            note += "\nℹ️ Авто-перебив выставит свои позиции заново на следующей проверке."
+        await orders_screen(cb, state, app, note)
+
+    # new order / prices / autobid add -> collection picker
+    async def begin(cb: CallbackQuery, state: FSMContext, app: App, flow: str):
+        await cb.answer("⏳")
+        colls = await app.get_collections()
+        opts = []
+        for c in colls:
+            fl = floor_of(c)
+            opts.append((c["name"], f"{c.get('title') or c['name']}" + (f" · {num(from_nano(fl))}" if fl else "")))
+        await state.update_data(flow=flow, spec={}, form={}, aform={})
+        title = {"order": "➕ Новый ордер — коллекция", "price": "📊 Цены — коллекция",
+                 "auto": "🤖 Новая позиция — коллекция"}[flow]
+        await start_pick(cb, state, "coll", title, opts, optional=False)
+
+    @r.callback_query(F.data == "new")
+    async def new_order(cb, state: FSMContext, app: App):
+        try:
+            await begin(cb, state, app, "order")
+        except NoAccount:
+            await need_account(cb, state)
+
+    @r.callback_query(F.data == "px")
+    async def prices(cb, state: FSMContext, app: App):
+        try:
+            await begin(cb, state, app, "price")
+        except NoAccount:
+            await need_account(cb, state)
+
+    @r.callback_query(F.data == "ab:add")
+    async def ab_add(cb, state: FSMContext, app: App):
+        try:
+            await begin(cb, state, app, "auto")
+        except NoAccount:
+            await need_account(cb, state)
+
+    # picker
+    @r.callback_query(F.data.startswith("pk:"))
+    async def pick_choose(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        p = (await state.get_data()).get("pick")
+        if not p:
+            return await main_screen(cb, state, app)
+        arg = cb.data[3:]
+        value = None if arg == "any" else p["opts"][int(arg)][0]
+        await picked(cb, state, app, value)
+
+    @r.callback_query(F.data.startswith("pkpg:"))
+    async def pick_page(cb: CallbackQuery, state: FSMContext):
+        await cb.answer()
+        data = await state.get_data()
+        data["pick"]["page"] = int(cb.data[5:])
+        await state.update_data(pick=data["pick"])
+        await render_pick(cb, state)
+
+    @r.callback_query(F.data == "pkq")
+    async def pick_reset(cb: CallbackQuery, state: FSMContext):
+        await cb.answer()
+        p = (await state.get_data())["pick"]
+        p.update(shown=list(range(len(p["opts"]))), page=0, q="")
+        await state.update_data(pick=p)
+        await state.set_state(St.pick)
+        await render_pick(cb, state)
+
+    @r.message(St.pick, F.text)
+    async def pick_search(msg: Message, state: FSMContext, app: App):
+        p = (await state.get_data())["pick"]
+        q = msg.text.strip().lower()
+        exact = [i for i, (v, l) in enumerate(p["opts"]) if v.lower() == q]
+        found = exact or [i for i, (v, l) in enumerate(p["opts"]) if q in f"{v} {l}".lower()]
+        if len(found) == 1:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            return await picked(msg, state, app, p["opts"][found[0]][0])
+        p.update(shown=found, page=0, q=msg.text.strip())
+        await state.update_data(pick=p)
+        await render_pick(msg, state)
+
+    # attributes
+    @r.callback_query(F.data.startswith("at:"))
+    async def attrs(cb: CallbackQuery, state: FSMContext, app: App):
+        kind = cb.data[3:]
+        data = await state.get_data()
+        spec = data.get("spec") or {}
+        if not spec.get("collection"):
+            await cb.answer()
+            return await main_screen(cb, state, app)
+        if kind == "ok":
+            await cb.answer("⏳")
+            flow = data["flow"]
+            if flow == "price":
+                return await book_screen(cb, state, app)
+            if flow == "order":
+                await state.update_data(form={})
+                return await order_form(cb, state, app)
+            await state.update_data(aform={})
+            return await ab_new_form(cb, state, app)
+        names = await app.get_attrs(spec["collection"], kind)
+        title = {"model": "Модель", "backdrop": "Фон", "symbol": "Символ"}[kind]
+        if not names:
+            return await cb.answer(f"{title}: вариантов нет", show_alert=True)
+        await cb.answer()
+        await start_pick(cb, state, kind, f"{title} — {spec['collection']}",
+                         [(n, n) for n in names], optional=True)
+
+    # order book
+    @r.callback_query(F.data.startswith("bk:"))
+    async def book(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳")
+        act = cb.data[3:]
+        if act == "r":
+            return await book_screen(cb, state, app)
+        if act == "order":
+            await state.update_data(flow="order", form={})
+            return await order_form(cb, state, app)
+        await state.update_data(flow="auto", aform={})
+        await ab_new_form(cb, state, app)
+
+    # manual order form
+    @r.callback_query(F.data.startswith("of:"))
+    async def order_form_cb(cb: CallbackQuery, state: FSMContext, app: App):
+        act = cb.data[3:]
+        data = await state.get_data()
+        form, spec = dict(data.get("form") or {}), data.get("spec") or {}
+        if not spec.get("collection"):
+            await cb.answer()
+            return await main_screen(cb, state, app)
+        if act == "price":
+            await cb.answer()
+            return await ask_value(cb, state, "o.price", "💲 Напиши цену за 1 подарок в TON, например <code>14.53</code>", "of:back")
+        if act == "qty":
+            await cb.answer()
+            return await ask_value(cb, state, "o.qty", "🔢 Сколько подарков купить? Напиши число.", "of:back")
+        if act == "mode":
+            form["transferable"] = not form.get("transferable")
+        elif act == "top" and form.get("best") is not None:
+            form["price"] = from_nano(form["best"] + to_nano(app.cfg.get("step") or 0.01))
+        elif act == "go":
+            await state.set_state(None)
+            return await place_order(cb, state, app, spec, form)
+        await cb.answer()
+        await state.update_data(form=form)
+        await state.set_state(None)
+        await order_form(cb, state, app)
+
+    async def place_order(cb, state, app: App, spec, form):
+        price, qty = form.get("price"), int(form.get("qty") or 1)
+        if not price:
+            return await cb.answer("Сначала задай цену", show_alert=True)
+        lim = await app.get_limits()
+        if lim.get("maxGiftsInOrder") and qty > int(lim["maxGiftsInOrder"]):
+            return await cb.answer(f"Максимум {lim['maxGiftsInOrder']} шт. в одном ордере", show_alert=True)
+        if lim.get("minSalePrice") and to_nano(price) < int(lim["minSalePrice"]):
+            return await cb.answer(f"Минимальная цена {ton(lim['minSalePrice'])}", show_alert=True)
+        await cb.answer("⏳ Ставлю…")
+        try:
+            await app.call("create_order", spec["collection"], to_nano(price), qty, to_nano(price),
+                           spec.get("model"), spec.get("backdrop"), spec.get("symbol"),
+                           bool(form.get("transferable")))
+        except RuntimeError as e:
+            hint = ("\nНа балансе @mrkt не хватает TON." if "INSUFFICIENT_ORDER_CREATOR_BALANCE" in str(e) else "")
+            return await show(cb, state, f"❌ Ордер не поставлен: {esc(e)}{hint}",
+                              kb([("« К ордеру", "of:back")], BACK))
+        await show(cb, state, f"✅ Ордер поставлен: {esc(autobid.title(spec))} — {qty} шт. по {num(price)} TON",
+                   kb([("📋 Мои ордера", "ord"), ("🤖 Держать в топе", "bk:auto")], BACK))
+
+    # autobid
+    @r.callback_query(F.data == "ab")
+    async def ab(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await ab_screen(cb, state, app)
+
+    @r.callback_query(F.data == "ab:run")
+    async def ab_run(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳")
+        err = await app.start_autobid()
+        await ab_screen(cb, state, app, f"❌ {err}" if err else "▶ Запущен. Изменения пришлю сюда.")
+
+    @r.callback_query(F.data == "ab:stop")
+    async def ab_stop(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await show(cb, state, "⏹ Остановить авто-перебив?\n\nВыставленные им ордера можно оставить "
+                              "(они перестанут подстраиваться) или снять.",
+                   kb([("⏹ Остановить, ордера оставить", "ab:stop:keep")],
+                      [("⏹ Остановить и снять ордера", "ab:stop:cancel")],
+                      [("« Назад", "ab")]))
+
+    @r.callback_query(F.data.startswith("ab:stop:"))
+    async def ab_stop_do(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳ Останавливаю после текущей проверки…")
+        n = await app.stop_autobid(cancel_orders=cb.data.endswith("cancel"))
+        await ab_screen(cb, state, app, "⏹ Остановлен." + (f" Снято ордеров: {n}." if n else ""))
+
+    @r.callback_query(F.data == "ab:set")
+    async def ab_settings(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        cfg = app.cfg
+        notify = cfg.get("notify", "all")
+        label = {"all": "все события", "buys": "покупки и ошибки", "off": "только покупки"}[notify]
+        await show(cb, state, f"⚙️ <b>Авто-перебив</b>\n\nШаг перебива: <b>{num(cfg['step'])} TON</b>\n"
+                              f"Проверка каждые: <b>{cfg['interval']} с</b>\nУведомления: <b>{label}</b>",
+                   kb([("💲 Шаг", "ab:s:step"), ("⏱ Интервал", "ab:s:interval")],
+                      [("🔔 Уведомления: " + label, "ab:s:notify")],
+                      [("« Назад", "ab")]))
+
+    @r.callback_query(F.data.startswith("ab:s:"))
+    async def ab_set_field(cb: CallbackQuery, state: FSMContext, app: App):
+        f = cb.data[5:]
+        if f == "notify":
+            order = ["all", "buys", "off"]
+            app.cfg["notify"] = order[(order.index(app.cfg.get("notify", "all")) + 1) % 3]
+            autobid.save(app.cfg)
+            return await ab_settings(cb, state, app)
+        await cb.answer()
+        prompt = {"step": "💲 Шаг перебива в TON (например <code>0.01</code>):",
+                  "interval": "⏱ Как часто проверять, в секундах (минимум 3):"}[f]
+        await ask_value(cb, state, f"set.{f}", prompt, "ab:set")
+
+    @r.callback_query(F.data.startswith("ab:i:"))
+    async def ab_item_cb(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await ab_item_screen(cb, state, app, cb.data[5:])
+
+    @r.callback_query(F.data.startswith("af:"))
+    async def ab_new_cb(cb: CallbackQuery, state: FSMContext, app: App):
+        act = cb.data[3:]
+        data = await state.get_data()
+        f, spec = dict(data.get("aform") or {}), data.get("spec") or {}
+        if not spec.get("collection"):
+            await cb.answer()
+            return await ab_screen(cb, state, app)
+        if act in ("qty", "max", "start"):
+            await cb.answer()
+            prompt = {"qty": "🔢 Сколько подарков купить всего?",
+                      "max": "💲 Максимально допустимая цена за 1 подарок, TON:",
+                      "start": "🏁 Цена, если чужих ордеров нет, TON (0 — минимальная цена @mrkt):"}[act]
+            return await ask_value(cb, state, f"a.{act}", prompt, "af:back")
+        if act == "mode":
+            f["transferable"] = not f.get("transferable")
+        elif act == "go":
+            if not f.get("max"):
+                return await cb.answer("Задай максимальную цену", show_alert=True)
+            it = autobid.new_item(spec["collection"], spec.get("model"), spec.get("backdrop"),
+                                  spec.get("symbol"), f["qty"], f["max"], f["transferable"],
+                                  f.get("start"))
+            app.cfg["items"].append(it)
+            autobid.save(app.cfg)
+            await cb.answer("✅ Добавлено")
+            note = "✅ Позиция добавлена."
+            if app.running:
+                note += " Авто-перебив подхватит её на следующей проверке."
+            return await ab_screen(cb, state, app, note)
+        await cb.answer()
+        await state.set_state(None)
+        await state.update_data(aform=f)
+        await ab_new_form(cb, state, app)
+
+    @r.callback_query(F.data.startswith("ae:"))
+    async def ab_edit(cb: CallbackQuery, state: FSMContext, app: App):
+        _, iid, act = cb.data.split(":", 2)
+        it = ab_item(app, iid)
+        if not it:
+            await cb.answer()
+            return await ab_screen(cb, state, app, "Позиция не найдена.")
+        note = ""
+        if act in ("qty", "max", "start"):
+            await cb.answer()
+            prompt = {"qty": "🔢 Сколько подарков купить всего?",
+                      "max": "💲 Максимальная цена за 1 подарок, TON:",
+                      "start": "🏁 Цена, если чужих ордеров нет, TON (0 — минимальная цена @mrkt):"}[act]
+            return await ask_value(cb, state, f"e.{act}.{iid}", prompt, f"ab:i:{iid}")
+        if act == "mode":
+            it["transferable"] = not it.get("transferable")
+            note = "🔁 Режим изменён — ордер переставится на следующей проверке."
+        elif act == "toggle":
+            it["enabled"] = not it.get("enabled")
+            if not it["enabled"]:
+                await app.cancel_item_order(it)
+                note = "⏸ Выключена, её ордер снят."
+            else:
+                note = "▶ Включена."
+        elif act == "reset":
+            it["reset"] = int(it.get("reset") or 0) + autobid.bought(it)
+            note = "♻️ Счётчик сброшен: покупки считаются с нуля."
+        elif act == "del":
+            await cb.answer()
+            return await show(cb, state, f"🗑 Удалить «{esc(autobid.title(it))}»? Её ордер будет снят.",
+                              kb([("🗑 Удалить", f"ae:{iid}:dely"), ("« Назад", f"ab:i:{iid}")]))
+        elif act == "dely":
+            await cb.answer("⏳")
+            it["enabled"] = False
+            await app.cancel_item_order(it)
+            if it in app.cfg["items"]:
+                app.cfg["items"].remove(it)
+            autobid.save(app.cfg)
+            return await ab_screen(cb, state, app, "🗑 Позиция удалена.")
+        await cb.answer()
+        autobid.save(app.cfg)
+        await ab_item_screen(cb, state, app, iid, note)
+
+    # typed values
+    @r.message(St.value, F.text)
+    async def value(msg: Message, state: FSMContext, app: App):
+        data = await state.get_data()
+        field, raw = data.get("field", ""), msg.text.strip().replace(",", ".").replace(" ", "")
+        if field == "proxy":
+            if not normalize_proxy(msg.text.strip()):
+                return await show(msg, state, "❌ Не понял формат прокси, отправь ещё раз.",
+                                  kb([("✖ Отмена", "set")]))
+            config.save_env({"MRKT_PROXY": msg.text.strip()})
+            app.reset_client()
+            return await settings_screen(msg, state, "✅ Прокси сохранён.")
+        parts = field.split(".")
+        key = parts[1] if len(parts) > 1 else ""
+        try:
+            val = float(raw)
+            if val < 0 or (val == 0 and key != "start"):
+                raise ValueError
+        except ValueError:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            warn = await msg.answer("Нужно положительное число, например <code>14.53</code>")
+            await asyncio.sleep(3)
+            try:
+                await warn.delete()
+            except Exception:
+                pass
+            return
+        if key in ("qty", "interval"):
+            val = max(1, int(val))
+        await state.set_state(None)
+        if field.startswith("o."):
+            form = dict(data.get("form") or {})
+            form[key] = val
+            await state.update_data(form=form)
+            return await order_form(msg, state, app)
+        if field.startswith("a."):
+            f = dict(data.get("aform") or {})
+            f[key] = (val or None) if key == "start" else val
+            await state.update_data(aform=f)
+            return await ab_new_form(msg, state, app)
+        if field.startswith("e."):
+            iid = parts[2]
+            it = ab_item(app, iid)
+            if it:
+                it[key] = (val or None) if key == "start" else val
+                autobid.save(app.cfg)
+            return await ab_item_screen(msg, state, app, iid, "✅ Сохранено.")
+        if field.startswith("set."):
+            app.cfg[key] = max(3, int(val)) if key == "interval" else val
+            autobid.save(app.cfg)
+            return await ab_screen(msg, state, app, "✅ Сохранено.")
+        await main_screen(msg, state, app)
+
+    # accounts
+    @r.callback_query(F.data == "acc")
+    async def accounts(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await drop_login(app)
+        await acc_screen(cb, state, app)
+
+    @r.callback_query(F.data.startswith("acc:s:"))
+    async def account(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        files = session_files()
+        n = int(cb.data[6:])
+        if n >= len(files):
+            return await acc_screen(cb, state, app)
+        f = files[n]
+        cur = current_session()
+        active = bool(cur and cur.resolve() == f.resolve())
+        rows = [] if active else [[("✅ Сделать активным", f"acc:use:{n}")]]
+        rows += [[("🗑 Удалить", f"acc:del:{n}"), ("« Назад", "acc")]]
+        await show(cb, state, f"👤 <b>{esc(account_label(f))}</b>\nФайл: <code>{esc(f.name)}</code>"
+                              + ("\n\nЭто активный аккаунт." if active else ""), kb(*rows))
+
+    @r.callback_query(F.data.startswith(("acc:use:", "acc:del:", "acc:dely:")))
+    async def account_act(cb: CallbackQuery, state: FSMContext, app: App):
+        act, n = cb.data.split(":")[1], int(cb.data.split(":")[2])
+        files = session_files()
+        if n >= len(files):
+            await cb.answer()
+            return await acc_screen(cb, state, app)
+        f = files[n]
+        if act == "use":
+            await cb.answer("⏳")
+            me = await session_user(str(f), os.getenv("API_ID"), os.getenv("API_HASH"),
+                                    os.getenv("MRKT_PROXY"))
+            if not me:
+                return await acc_screen(cb, state, app, "❌ Эта сессия больше не авторизована — удали её и войди заново.")
+            save_account(f, me)
+            await switch_account(app, f)
+            return await acc_screen(cb, state, app, f"✅ Активный аккаунт: <b>{esc(account_label(f))}</b>")
+        if act == "del":
+            await cb.answer()
+            return await show(cb, state, f"🗑 Удалить сессию <b>{esc(account_label(f))}</b> из программы?\n"
+                                         "Сам аккаунт Telegram не пострадает.",
+                              kb([("🗑 Удалить", f"acc:dely:{n}"), ("« Назад", "acc")]))
+        await cb.answer()
+        cur = current_session()
+        if cur and cur.resolve() == f.resolve():
+            if app.running:
+                await app.stop_autobid(cancel_orders=False)
+            config.save_env({"MRKT_SESSION": None})
+            app.reset_client()
+        for p in (f, Path(str(f) + "-journal")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        await acc_screen(cb, state, app, "🗑 Сессия удалена.")
+
+    @r.callback_query(F.data == "acc:login")
+    async def login_start(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await drop_login(app)
+        await state.set_state(St.phone)
+        await show(cb, state, "📱 Отправь номер телефона аккаунта, с которого будут ставиться ордера, "
+                              "в международном формате: <code>+79991234567</code>",
+                   kb([("✖ Отмена", "acc")]))
+
+    @r.message(St.phone, F.text)
+    async def login_phone(msg: Message, state: FSMContext, app: App):
+        phone = re.sub(r"[^\d+]", "", msg.text)
+        if not phone.startswith("+"):
+            phone = "+" + phone
+        if len(phone) < 9:
+            return await show(msg, state, "❌ Похоже, номер неполный. Пример: <code>+79991234567</code>",
+                              kb([("✖ Отмена", "acc")]))
+        path = config.SESSIONS_DIR / f"{phone.lstrip('+')}.session"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        client = _client(str(path), os.getenv("API_ID"), os.getenv("API_HASH"), os.getenv("MRKT_PROXY"))
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                await client.disconnect()
+                await state.set_state(None)
+                return await finish_login(msg, state, app, path, me)
+            sent = await client.send_code_request(phone)
+        except tg_errors.PhoneNumberInvalidError:
+            await client.disconnect()
+            return await show(msg, state, "❌ Telegram не принял номер. Пример: <code>+79991234567</code>",
+                              kb([("✖ Отмена", "acc")]))
+        except tg_errors.FloodWaitError as e:
+            await client.disconnect()
+            await state.set_state(None)
+            return await acc_screen(msg, state, app, f"❌ Telegram просит подождать {e.seconds} с перед новой попыткой.")
+        except Exception as e:
+            await client.disconnect()
+            await state.set_state(None)
+            hint = "\nПроверь API_ID/API_HASH: <code>start.bat setup</code>." if "api_id" in str(e).lower() else ""
+            return await acc_screen(msg, state, app, f"❌ Не удалось отправить код: {esc(e)}{hint}")
+        app.login = {"client": client, "phone": phone, "hash": sent.phone_code_hash,
+                     "path": path, "code": ""}
+        await state.set_state(St.code)
+        await show(msg, state, code_text(""), keypad(""))
+
+    @r.callback_query(F.data.startswith("kp:"))
+    async def login_keypad(cb: CallbackQuery, state: FSMContext, app: App):
+        lg = app.login
+        if not lg:
+            await cb.answer("Вход уже не активен", show_alert=True)
+            return await acc_screen(cb, state, app)
+        key = cb.data[3:]
+        if key.isdigit():
+            if len(lg["code"]) < 8:
+                lg["code"] += key
+        elif key == "back":
+            lg["code"] = lg["code"][:-1]
+        elif key == "ok":
+            if len(lg["code"]) < 5:
+                return await cb.answer("В коде 5–6 цифр", show_alert=True)
+            await cb.answer("⏳")
+            try:
+                await lg["client"].sign_in(lg["phone"], lg["code"], phone_code_hash=lg["hash"])
+            except tg_errors.PhoneCodeInvalidError:
+                lg["code"] = ""
+                return await show(cb, state, code_text("", "❌ Неверный код, набери ещё раз."), keypad(""))
+            except tg_errors.PhoneCodeExpiredError:
+                await drop_login(app)
+                await state.set_state(None)
+                return await acc_screen(cb, state, app, "❌ Код истёк. Нажми «Войти по номеру» ещё раз.")
+            except tg_errors.SessionPasswordNeededError:
+                await state.set_state(St.password)
+                return await show(cb, state, "🔑 На аккаунте включён облачный пароль (2FA).\n"
+                                             "Отправь его сообщением — я сразу удалю его из чата.",
+                                  kb([("✖ Отмена", "lg:cancel")]))
+            return await login_done(cb, state, app)
+        await cb.answer()
+        await show(cb, state, code_text(lg["code"]), keypad(lg["code"]))
+
+    async def login_done(event, state, app: App):
+        lg = app.login
+        me = await lg["client"].get_me()
+        lg["done"] = True
+        await drop_login(app, remove_file=False)
+        await state.set_state(None)
+        await finish_login(event, state, app, lg["path"], me)
+
+    @r.message(St.password, F.text)
+    async def login_password(msg: Message, state: FSMContext, app: App):
+        pw = msg.text
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        lg = app.login
+        if not lg:
+            return await acc_screen(msg, state, app)
+        try:
+            await lg["client"].sign_in(password=pw)
+        except tg_errors.PasswordHashInvalidError:
+            return await show(msg, state, "❌ Неверный пароль. Отправь ещё раз.", kb([("✖ Отмена", "lg:cancel")]))
+        await login_done(msg, state, app)
+
+    @r.message(St.code)
+    async def code_typed(msg: Message, state: FSMContext, app: App):
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        await drop_login(app)
+        await acc_screen(msg, state, app, "⚠️ Код нельзя отправлять сообщением — Telegram сразу "
+                                          "блокирует такой код. Нажми «Войти по номеру» заново "
+                                          "и набери новый код кнопками.")
+
+    @r.callback_query(F.data == "lg:cancel")
+    async def login_cancel(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await drop_login(app)
+        await acc_screen(cb, state, app, "Вход отменён.")
+
+    @r.callback_query(F.data == "acc:file")
+    async def upload_start(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await state.set_state(St.upload)
+        await show(cb, state, "📎 Отправь файл сессии Telethon (<code>.session</code>) документом.",
+                   kb([("✖ Отмена", "acc")]))
+
+    @r.message(St.upload, F.document)
+    async def upload(msg: Message, state: FSMContext, app: App):
+        doc = msg.document
+        name = Path(doc.file_name or "account.session").name
+        if not name.endswith(".session") or (doc.file_size or 0) > 5_000_000:
+            return await show(msg, state, "❌ Нужен файл с расширением <code>.session</code>.",
+                              kb([("✖ Отмена", "acc")]))
+        config.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        path = config.SESSIONS_DIR / name
+        n = 1
+        while path.exists():
+            path = config.SESSIONS_DIR / f"{Path(name).stem}_{n}.session"
+            n += 1
+        await msg.bot.download(doc, destination=path)
+        try:
+            me = await session_user(str(path), os.getenv("API_ID"), os.getenv("API_HASH"),
+                                    os.getenv("MRKT_PROXY"))
+        except Exception as e:
+            me, err = None, e
+        else:
+            err = None
+        if not me:
+            path.unlink(missing_ok=True)
+            reason = f": {esc(err)}" if err else " — сессия не авторизована."
+            await state.set_state(None)
+            return await acc_screen(msg, state, app, f"❌ Не получилось войти по этому файлу{reason}\n"
+                                                     "Нужна сессия Telethon (Pyrogram не подойдёт).")
+        await state.set_state(None)
+        await finish_login(msg, state, app, path, me)
+
+    # settings
+    @r.callback_query(F.data == "set")
+    async def settings(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await settings_screen(cb, state)
+
+    async def settings_screen(event, state, note=""):
+        await state.set_state(None)
+        proxy = os.getenv("MRKT_PROXY")
+        await show(event, state, ((note + "\n\n") if note else "") + "⚙️ <b>Настройки</b>\n\n"
+                              f"Прокси: <code>{esc(proxy) if proxy else 'нет'}</code>\n"
+                              "Используется для @mrkt и входа в аккаунт; для самого бота — после перезапуска.\n\n"
+                              "API_ID / API_HASH и токен бота меняются на компьютере: "
+                              "<code>start.bat setup</code>.",
+                   kb([("✏️ Изменить прокси", "set:proxy")] + ([("🚫 Убрать", "set:noproxy")] if proxy else []),
+                      BACK))
+
+    @r.callback_query(F.data == "set:noproxy")
+    async def no_proxy(cb: CallbackQuery, state: FSMContext, app: App):
+        config.save_env({"MRKT_PROXY": None})
+        app.reset_client()
+        await settings(cb, state, app)
+
+    @r.callback_query(F.data == "set:proxy")
+    async def proxy_ask(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await state.update_data(field="proxy", back="set")
+        await state.set_state(St.value)
+        await show(cb, state, "Отправь прокси: <code>socks5://user:pass@host:port</code>, "
+                              "<code>http://host:port</code> или <code>host:port:user:pass</code>",
+                   kb([("✖ Отмена", "set")]))
+
+    # anything else -> menu
+    @r.callback_query()
+    async def stale(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await main_screen(cb, state, app)
+
+    @r.message()
+    async def fallback(msg: Message, state: FSMContext, app: App):
+        await main_screen(msg, state, app)
+
+    return r
+
+
+async def on_error(event: ErrorEvent, app: App):
+    exc = event.exception
+    log.error("handler error", exc_info=exc)
+    upd = event.update
+    target = upd.callback_query.message if upd.callback_query else upd.message
+    if isinstance(exc, NoAccount):
+        text = "👤 Сначала добавь торгующий аккаунт: Меню → Аккаунты."
+    else:
+        text = f"❌ Ошибка: {esc(exc)}"
+    if upd.callback_query:
+        try:
+            await upd.callback_query.answer()
+        except Exception:
+            pass
+    try:
+        if target:
+            await target.answer(text, reply_markup=kb(BACK))
+    except Exception:
+        pass
+    return True
+
+
+# ── entry point ──────────────────────────────────────────────────────────────
+
+async def _main():
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    proxy = normalize_proxy(os.getenv("MRKT_PROXY"))
+    if proxy and proxy.startswith("socks5h://"):
+        proxy = "socks5://" + proxy[len("socks5h://"):]
+    session = AiohttpSession(proxy=proxy) if proxy else AiohttpSession()
+    bot = Bot(os.environ["BOT_TOKEN"], session=session,
+              default=DefaultBotProperties(parse_mode="HTML"))
+    try:
+        me = await bot.get_me()
+    except Exception as e:
+        print(f"❌ Не удалось подключиться к боту: {e}\n"
+              "Проверь токен (start.bat setup) и интернет/прокси.")
+        await bot.session.close()
+        return
+    app = App(bot)
+    app.loop = asyncio.get_running_loop()
+    dp = Dispatcher(storage=MemoryStorage())
+    dp["app"] = app
+    dp.include_router(guest_router())
+    dp.include_router(admin_router())
+    dp.errors.register(on_error)
+    await bot.set_my_commands([BotCommand(command="start", description="Главное меню")])
+
+    print(f"\n✅ Бот @{me.username} запущен: https://t.me/{me.username}")
+    if not app.admins():
+        app.pin = f"{secrets.randbelow(10 ** 6):06d}"
+        print(f"\n🔑 Открой бота в Telegram и отправь ему этот PIN, чтобы стать владельцем: {app.pin}\n")
+    else:
+        print("Управление — в Telegram. Это окно не закрывай: пока оно открыто, бот работает.")
+    if app.cfg.get("running"):
+        err = await app.start_autobid(resumed=True)
+        if err:
+            app.cfg["running"] = False
+            autobid.save(app.cfg)
+    try:
+        await dp.start_polling(bot, handle_signals=False)
+    finally:
+        if app.running:
+            app.stop_event.set()
+            app.cfg["running"] = True  # resume on next start
+            autobid.save(app.cfg)
+        await bot.session.close()
+
+
+def run():
+    from .wizard import ensure_bot_ready
+    try:
+        ensure_bot_ready()
+        asyncio.run(_main())
+    except (KeyboardInterrupt, EOFError):
+        print("\nБот остановлен.")
