@@ -1,0 +1,9 @@
+# Telegram sessions and secrets — never commit
+*.session
+*.session-journal
+.env
+
+__pycache__/
+*.pyc
+.venv/
+venv/

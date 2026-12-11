@@ -1,0 +1,4 @@
+telethon>=1.36,<2
+requests
+# SOCKS-прокси (--proxy socks5://...)
+pysocks
