@@ -11,6 +11,8 @@ Order endpoints (from the web app, cdn.tgmrkt.io):
     POST /orders/cancel/<id>
     POST /orders/get-my-orders   {<gift filters>, ordering, lowToHigh, cursor, count}
                                  -> {orders: [...], cursor}
+    POST /orders                 {<gift filters>, ordering, lowToHigh, cursor, count}
+                                 -> everyone's orders {orders: [... isMine], cursor}
     POST /orders/top             {collectionName, modelName, backdropName, symbolName}
                                  -> best order for those attributes {priceMaxNanoTONs, ...}
     GET  /balance, GET /configs, GET /gifts/collections,
@@ -177,6 +179,28 @@ class MrktClient:
             "quantity": int(quantity),
             "isTransferable": bool(transferable_only),
         }, safe=False)
+
+    def orders(self, collection, model=None, backdrop=None, symbol=None,
+               pages: int = 10) -> list:
+        """Everyone's buy orders for these filters (own ones carry isMine),
+        highest price first. Prices are exact nanoTON — the app shows them floored."""
+        out, cursor = [], ""
+        for _ in range(pages):
+            page = self._post("/orders", {
+                **GIFT_FILTERS, "isPremarket": False,
+                "collectionNames": [collection],
+                "modelNames": [model] if model else [],
+                "backdropNames": [backdrop] if backdrop else [],
+                "symbolNames": [symbol] if symbol else [],
+                "ordering": "Price", "lowToHigh": False, "query": None,
+                "cursor": cursor, "count": 20,
+            }) or {}
+            batch = page.get("orders") or []
+            out.extend(batch)
+            cursor = page.get("cursor")
+            if not cursor or len(batch) < 20:
+                break
+        return sorted(out, key=lambda o: int(o.get("priceMaxNanoTONs") or 0), reverse=True)
 
     def cancel_order(self, order_id) -> dict:
         return self._post(f"/orders/cancel/{order_id}", safe=False)

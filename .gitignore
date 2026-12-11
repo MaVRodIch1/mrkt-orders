@@ -11,3 +11,4 @@ venv/
 # свои ордера и сессии
 orders.json
 sessions/
+autobid.json

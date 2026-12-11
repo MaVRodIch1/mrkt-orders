@@ -262,6 +262,11 @@ def cmd_cancel(cl, args):
             print(f"❌ {oid}: {e}")
 
 
+def cmd_autobid(cl, args):
+    from .autobid import run
+    run(cl)
+
+
 def _add_attr_args(p):
     p.add_argument("collection", help="имя коллекции (как в `collections`)")
     p.add_argument("--model")
@@ -315,6 +320,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="все активные")
     p.add_argument("-y", "--yes", action="store_true")
     p.set_defaults(fn=cmd_cancel)
+
+    sub.add_parser("autobid", help="авто-перебив по autobid.json (настраивается в меню, пункт 9)") \
+        .set_defaults(fn=cmd_autobid)
 
     sub.add_parser("setup", help="настройка: API-ключи, вход в Telegram, прокси")
     sub.add_parser("menu", help="интерактивное меню (то же, что запуск без команды)")

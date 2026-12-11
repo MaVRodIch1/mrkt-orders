@@ -2,7 +2,7 @@
 import json
 import os
 
-from . import config, wizard
+from . import autobid, config, wizard
 from .cli import (_attrs, _place, _ton, attr_names, connect, floor_of, order_line,
                   show_balance)
 from .client import MrktClient
@@ -17,6 +17,7 @@ MENU = """
  6. Узнать лучший ордер (цену топа)
  7. Коллекции: поиск, модели, фоны, символы
  8. Настройки: аккаунт, прокси, API-ключи
+ 9. Авто-перебив (держать ордера в топе)
  0. Выход
 """
 
@@ -210,6 +211,122 @@ class Menu:
             names = attr_names(fetch(coll), key)
             print(f"\n{title} ({len(names)}): {', '.join(names)}")
 
+    # ── auto-outbid ─────────────────────────────────────────────────────────────
+
+    def autobid(self):
+        while True:
+            cfg = autobid.load()
+            print("\n════════ Авто-перебив ════════")
+            print(f"Шаг перебива {cfg['step']:g} TON, проверка каждые {cfg['interval']} с.")
+            if cfg["items"]:
+                for n, it in enumerate(cfg["items"], 1):
+                    print(f"  {n}. {autobid.describe(it)}")
+            else:
+                print("  Позиций пока нет — добавь коллекцию.")
+            print("\n 1. ▶ Запустить\n 2. Добавить коллекцию\n 3. Изменить позицию\n"
+                  " 4. Удалить позицию\n 5. Шаг и интервал\n 0. Назад")
+            ch = input("Пункт: ").strip()
+            if ch in ("0", ""):
+                return
+            if ch == "1":
+                autobid.run(self.client())
+                input("\nEnter — назад…")
+            elif ch == "2":
+                self.autobid_add(cfg)
+            elif ch in ("3", "4") and cfg["items"]:
+                it = self.pick_item(cfg)
+                if it is None:
+                    continue
+                if ch == "4":
+                    if it.get("current"):
+                        print("⚠️  У позиции есть выставленный ордер — он останется. "
+                              "Снять его можно в пункте 5 главного меню.")
+                    if wizard._yes(f"Удалить «{autobid.title(it)}»?"):
+                        cfg["items"].remove(it)
+                        autobid.save(cfg)
+                else:
+                    self.autobid_edit(cfg, it)
+            elif ch == "5":
+                cfg["step"] = ask_ton("Шаг перебива, TON", default=cfg["step"])
+                cfg["interval"] = ask_int("Проверять каждые N секунд", default=int(cfg["interval"]))
+                autobid.save(cfg)
+
+    @staticmethod
+    def pick_item(cfg):
+        raw = input("Номер позиции: ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(cfg["items"]):
+            return cfg["items"][int(raw) - 1]
+        return None
+
+    @staticmethod
+    def ask_mode(current: bool | None = None) -> bool:
+        print("Какие подарки покупать?\n  1. Без трансферлока (только те, что можно сразу передать)\n"
+              "  2. Любые")
+        default = "" if current is None else ("1" if current else "2")
+        while True:
+            raw = input(f"Выбор (1/2){f' [{default}]' if default else ''}: ").strip() or default
+            if raw in ("1", "2"):
+                return raw == "1"
+
+    def autobid_add(self, cfg):
+        coll = self.pick_collection()
+        model = self.pick_attr(coll, "model")
+        backdrop = self.pick_attr(coll, "backdrop")
+        symbol = self.pick_attr(coll, "symbol")
+        item = autobid.new_item(coll, model, backdrop, symbol)
+        book = self.client().orders(coll, model, backdrop, symbol)
+        foreign = [o for o in book if autobid._same_attrs(o, item) and not o.get("isMine")
+                   and MrktClient.is_active(o)]
+        print(f"\n📌 {autobid.title(item)}")
+        if foreign:
+            print("   Чужие ордера (точная сумма):")
+            for o in foreign[:5]:
+                print(f"     {autobid._ton(o['priceMaxNanoTONs'])} × "
+                      f"{int(o.get('totalQuantity') or 0) - int(o.get('completedQuantity') or 0)} шт."
+                      f"{'  без трансферлока' if o.get('isTransferable') else ''}")
+        else:
+            print("   Чужих ордеров нет")
+        item["qty"] = ask_int("Сколько подарков купить всего", default=1)
+        item["max"] = ask_ton("Максимально допустимая цена за 1 подарок, TON")
+        item["transferable"] = self.ask_mode()
+        raw = input("Цена, если чужих ордеров нет, TON (Enter — минимальная в @mrkt): ")
+        raw = raw.strip().replace(",", ".")
+        try:
+            item["start"] = float(raw) if raw else None
+        except ValueError:
+            item["start"] = None
+        cfg["items"].append(item)
+        autobid.save(cfg)
+        print("✅ Добавлено: " + autobid.describe(item))
+
+    def autobid_edit(self, cfg, it):
+        print("\n" + autobid.describe(it))
+        print(" 1. Количество\n 2. Максимальная цена\n 3. Без трансферлока / Любые\n"
+              " 4. Цена без конкурентов\n 5. Включить / выключить\n 6. Сбросить счётчик купленного")
+        ch = input("Что изменить: ").strip()
+        if ch == "1":
+            it["qty"] = ask_int("Сколько купить всего", default=int(it["qty"]))
+        elif ch == "2":
+            it["max"] = ask_ton("Максимальная цена, TON", default=it["max"])
+        elif ch == "3":
+            it["transferable"] = self.ask_mode(it.get("transferable"))
+        elif ch == "4":
+            raw = input("Цена, если чужих ордеров нет, TON (Enter — минимальная): ")
+            raw = raw.strip().replace(",", ".")
+            try:
+                it["start"] = float(raw) if raw else None
+            except ValueError:
+                pass
+        elif ch == "5":
+            it["enabled"] = not it.get("enabled")
+        elif ch == "6":
+            # Count from now on: what was bought so far stops counting.
+            it["reset"] = int(it.get("reset") or 0) + autobid.bought(it)
+        else:
+            return
+        autobid.save(cfg)
+        print("✅ " + autobid.describe(it))
+
     def settings(self):
         wizard.full_setup()
         self.cl = None
@@ -218,7 +335,7 @@ class Menu:
     def run(self):
         actions = {"1": self.balance, "2": self.my_orders, "3": self.create,
                    "4": self.place_file, "5": self.cancel, "6": self.top,
-                   "7": self.browse, "8": self.settings}
+                   "7": self.browse, "8": self.settings, "9": self.autobid}
         while True:
             print(MENU)
             try:
