@@ -82,30 +82,47 @@ class MrktClient:
         # Passed on every request: env HTTP(S)_PROXY would override Session.proxies.
         self.proxies = {"http": proxy, "https": proxy} if proxy else None
         self.token = None
+        # Optional () -> (init_data, photo): fresh login data when the token expires.
+        self.refresh = None
 
-    def _send(self, method: str, path: str, **kw):
-        for attempt in range(len(self.RETRY_PAUSES) + 1):
+    def _send(self, method: str, path: str, safe: bool, **kw):
+        """safe: the call only reads, so a retry after a timeout cannot double anything."""
+        refreshed = False
+        attempt = 0
+        while True:
             try:
                 r = self.s.request(method, BASE + path, timeout=30, proxies=self.proxies, **kw)
             except requests.RequestException as e:
-                if attempt == len(self.RETRY_PAUSES):
+                # A write that timed out may still have gone through: never resend it
+                # unless the connection was not even made.
+                resend = safe or isinstance(e, (requests.ConnectTimeout, requests.exceptions.ProxyError))
+                if not resend or attempt == len(self.RETRY_PAUSES):
                     raise RuntimeError(f"{method} {path}: {type(e).__name__} {e}") from e
                 time.sleep(self.RETRY_PAUSES[attempt])
+                attempt += 1
                 continue
             if r.ok:
                 return r.json() if r.text else {}
+            # Expired token: the request was rejected before doing anything, so
+            # log in again and repeat it once (safe for create too).
+            if r.status_code == 401 and self.refresh and path != "/auth" and not refreshed:
+                refreshed = True
+                self.init_data, self.photo = self.refresh()
+                self.auth()
+                continue
             # Only reads are retried: a repeated create could place two orders.
-            if method == "GET" and r.status_code in self.RETRY_STATUS \
+            if safe and r.status_code in self.RETRY_STATUS \
                     and attempt < len(self.RETRY_PAUSES):
                 time.sleep(self.RETRY_PAUSES[attempt])
+                attempt += 1
                 continue
             raise RuntimeError(f"{method} {path} {r.status_code}: {r.text[:300]}")
 
     def _get(self, path, params=None):
-        return self._send("GET", path, params=params)
+        return self._send("GET", path, True, params=params)
 
-    def _post(self, path, body=None):
-        return self._send("POST", path, json=body)
+    def _post(self, path, body=None, safe=True):
+        return self._send("POST", path, safe, json=body)
 
     def auth(self) -> str:
         data = self._post("/auth", {"data": self.init_data, "photo": self.photo, "appId": None})
@@ -159,10 +176,10 @@ class MrktClient:
             "priceMaxNanoTONs": int(price_max_nano),
             "quantity": int(quantity),
             "isTransferable": bool(transferable_only),
-        })
+        }, safe=False)
 
     def cancel_order(self, order_id) -> dict:
-        return self._post(f"/orders/cancel/{order_id}")
+        return self._post(f"/orders/cancel/{order_id}", safe=False)
 
     def my_orders(self, limit: int = 200) -> list:
         """All own orders (active and finished), newest first as the app shows."""

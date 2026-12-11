@@ -7,3 +7,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# свои ордера и сессии
+orders.json
+sessions/

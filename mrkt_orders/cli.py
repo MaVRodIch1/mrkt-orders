@@ -10,9 +10,11 @@ Command line for @mrkt buy orders:
     python -m mrkt_orders place orders.json
     python -m mrkt_orders list
     python -m mrkt_orders cancel <id> [<id> ...] | --all
+    python -m mrkt_orders setup        # API keys, Telegram login, proxy
+    python -m mrkt_orders              # no command: interactive menu
 
 Session and API keys: --session / MRKT_SESSION, --api-id / API_ID,
---api-hash / API_HASH, --proxy / MRKT_PROXY (also read from ./.env).
+--api-hash / API_HASH, --proxy / MRKT_PROXY (also read from .env).
 """
 import argparse
 import asyncio
@@ -21,21 +23,9 @@ import os
 import sys
 from pathlib import Path
 
+from . import config
 from .client import MrktClient, from_nano, to_nano
 from .tg import mrkt_init_data
-
-
-def _load_dotenv(path=Path(".env")):
-    """KEY=VALUE lines from ./.env; real environment variables win."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-    for ln in lines:
-        ln = ln.strip()
-        if ln and not ln.startswith("#") and "=" in ln:
-            k, v = ln.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 def _ton(nano) -> str:
@@ -56,16 +46,25 @@ def _confirm(text: str, yes: bool) -> bool:
     return input(f"{text} (yes/n): ").strip().lower() in ("yes", "y", "да")
 
 
-def _connect(args) -> MrktClient:
-    if not args.session:
-        sys.exit("Укажи сессию: --session путь/к/аккаунту.session (или MRKT_SESSION)")
-    if not (args.api_id and args.api_hash):
-        sys.exit("Нужны API_ID и API_HASH (my.telegram.org): --api-id/--api-hash или .env")
-    init_data, photo = asyncio.run(
-        mrkt_init_data(args.session, int(args.api_id), str(args.api_hash)))
-    cl = MrktClient(init_data, photo, args.proxy)
+def connect(session, api_id, api_hash, proxy=None) -> MrktClient:
+    """Logged-in @mrkt client; re-logs in by itself when the token expires."""
+    session = config.resolve_session(session)
+
+    def fresh():
+        return asyncio.run(mrkt_init_data(session, int(api_id), str(api_hash), proxy))
+
+    cl = MrktClient(*fresh(), proxy)
+    cl.refresh = fresh
     cl.auth()
     return cl
+
+
+def _connect(args) -> MrktClient:
+    if not args.session:
+        sys.exit("Нет сессии. Запусти `python -m mrkt_orders setup` (или укажи --session)")
+    if not (args.api_id and args.api_hash):
+        sys.exit("Нет API_ID и API_HASH. Запусти `python -m mrkt_orders setup`")
+    return connect(args.session, args.api_id, args.api_hash, args.proxy)
 
 
 def _limits(cl: MrktClient) -> dict:
@@ -147,13 +146,28 @@ def _place(cl, specs: list, yes: bool):
     print(f"Готово: поставлено {placed} из {len(specs)}")
 
 
-def cmd_balance(cl, args):
+def show_balance(cl):
     b = cl.balance() or {}
+    if not isinstance(b, dict):
+        print(f"Баланс: {b}")
+        return
     for k, v in b.items():
-        if isinstance(v, (int, float)) and k.lower().startswith(("nano", "hard", "ton")):
-            print(f"{k}: {from_nano(v):g}")
+        if isinstance(v, (int, float)) and ("nano" in k.lower() or k.lower().startswith(("hard", "ton"))):
+            print(f"{k}: {from_nano(v):g} TON")
         else:
             print(f"{k}: {v}")
+
+
+def floor_of(c: dict):
+    """Floor price (nano) of a collection entry, whatever the key is called."""
+    for k, v in c.items():
+        if "floor" in k.lower() and isinstance(v, (int, float)) and v:
+            return v
+    return None
+
+
+def cmd_balance(cl, args):
+    show_balance(cl)
 
 
 def cmd_collections(cl, args):
@@ -162,15 +176,25 @@ def cmd_collections(cl, args):
         name, title = c.get("name"), c.get("title")
         if q and q not in f"{name} {title}".lower():
             continue
-        floor = c.get("floorPrice") or c.get("floorPriceNanoTONs")
+        floor = floor_of(c)
         print(f"{name:<28} {title or '':<28} {('floor ' + _ton(floor)) if floor else ''}")
+
+
+def attr_names(items, key: str) -> list[str]:
+    """Names from /gifts/models|backdrops|symbols (objects or plain strings)."""
+    out = set()
+    for i in items or []:
+        name = i if isinstance(i, str) else (i.get(key) or i.get("name") or i.get("title"))
+        if name:
+            out.add(name)
+    return sorted(out)
 
 
 def cmd_attrs(cl, args):
     for title, items, key in (("Модели", cl.models(args.collection), "modelName"),
                               ("Фоны", cl.backdrops(args.collection), "backdropName"),
                               ("Символы", cl.symbols(args.collection), "symbolName")):
-        names = sorted({i.get(key) for i in items or [] if i.get(key)})
+        names = attr_names(items, key)
         print(f"{title} ({len(names)}): {', '.join(names)}")
 
 
@@ -203,18 +227,20 @@ def cmd_place(cl, args):
     _place(cl, specs, args.yes)
 
 
+def order_line(o: dict) -> str:
+    active = MrktClient.is_active(o)
+    return (f"{'🟢' if active else '⚪'} {_attrs(o):<45} {_ton(o.get('priceMaxNanoTONs'))}  "
+            f"куплено {o.get('completedQuantity') or 0}/{o.get('totalQuantity')}  "
+            f"до {o.get('endAt') or '—'}  id {o.get('id')}")
+
+
 def cmd_list(cl, args):
-    orders = cl.my_orders()
     shown = 0
-    for o in orders:
-        active = MrktClient.is_active(o)
-        if not active and not args.all:
+    for o in cl.my_orders():
+        if not MrktClient.is_active(o) and not args.all:
             continue
         shown += 1
-        print(f"{'🟢' if active else '⚪'} {o.get('id')}  {_attrs(o):<45} "
-              f"{_ton(o.get('priceMaxNanoTONs'))}  "
-              f"{o.get('completedQuantity') or 0}/{o.get('totalQuantity')}  "
-              f"до {o.get('endAt') or '—'}")
+        print(order_line(o))
     if not shown:
         print("Активных ордеров нет" if not args.all else "Ордеров нет")
 
@@ -289,11 +315,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="все активные")
     p.add_argument("-y", "--yes", action="store_true")
     p.set_defaults(fn=cmd_cancel)
+
+    sub.add_parser("setup", help="настройка: API-ключи, вход в Telegram, прокси")
+    sub.add_parser("menu", help="интерактивное меню (то же, что запуск без команды)")
     return ap
 
 
+def _utf8_console():
+    # Windows consoles default to cp866/cp1251 and choke on emoji.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv=None):
-    _load_dotenv()
+    _utf8_console()
+    config.load_dotenv()
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv == ["menu"]:
+        from .menu import run
+        run()
+        return
     args = build_parser().parse_args(argv)
+    if args.cmd == "setup":
+        from .wizard import full_setup
+        full_setup()
+        return
+    if args.cmd == "menu":
+        return
     cl = _connect(args)
     args.fn(cl, args)
