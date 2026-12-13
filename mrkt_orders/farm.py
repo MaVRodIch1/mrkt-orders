@@ -35,7 +35,7 @@ EVENT_END = "2026-12-14T14:30:00Z"
 CHEAP_COLLECTIONS = ("Xmas Stocking", "Easter Egg", "Lol Pop", "Lunar Snake",
                      "Snake Box", "Instant Ramen")
 MIN_INTERVAL = 20
-VERSION = 2
+VERSION = 3
 
 DEFAULTS = {
     "target": 310,          # stop at this many event points
@@ -45,7 +45,8 @@ DEFAULTS = {
     "collections": list(CHEAP_COLLECTIONS),  # [] = all; names or titles
     "interval": 20,         # seconds between deals: random 20–26 s
     "list_fallback": True,  # unsold gift after LIST_AFTER passes -> list at cost
-    "max_held": 3,          # pause buying while this many gifts are stuck unsold
+    "hold_min": 5,          # minutes to keep a bought gift before selling it into an order
+    "max_held": 10,         # pause buying while this many gifts wait to be sold
     "leaderboard": LEADERBOARD,
     "running": False,
     "notify": "some",       # all | some (every 10th deal) | off
@@ -73,10 +74,13 @@ def load() -> dict:
     except (OSError, ValueError):
         data = {}
     data = data if isinstance(data, dict) else {}
-    if int(data.get("version") or 1) < VERSION:
+    version = int(data.get("version") or 1)
+    if version < 2:
         # v1 defaults (5 TON max, 0.15 loss, all collections) can't buy ~7.2 TON gifts
         for k in ("budget", "max_price", "max_loss", "collections", "interval"):
             data.pop(k, None)
+    if version < 3:
+        data.pop("max_held", None)      # 3 is too few once gifts are held for minutes
     out = {**DEFAULTS, **data, "version": VERSION}
     out["stats"] = {**_stats(), **(out.get("stats") or {})}
     out["traded"] = list(out.get("traded") or [])
@@ -201,6 +205,7 @@ def settings_text(cfg: dict) -> str:
             f"📉 Макс. потеря на сделке: {cfg['max_loss']:g} TON\n"
             f"🗂 Коллекции: {cols}\n"
             f"⏱ Пауза между сделками: {cfg['interval']}–{int(cfg['interval']) * 1.3:.0f} с (случайно)\n"
+            f"⌛ Держать подарок перед продажей: {cfg['hold_min']:g} мин\n"
             f"🏪 Непроданное выставлять за цену покупки: "
             f"{'да' if cfg['list_fallback'] else 'нет'}")
 
@@ -529,6 +534,17 @@ class Farm:
                                             "symbolName", "nextTransferDate")}}
         cfg["held"][gid] = h
         save(cfg)
+        hold = float(cfg.get("hold_min") or 0)
+        if hold > 0:
+            # Sales right after buying got their proceeds frozen until after the event;
+            # a sale a few minutes later did not. Keep the gift for a while first.
+            h["ready_at"] = time.time() + hold * 60
+            save(cfg)
+            self.notify(f"🛒 {title}: купил за {from_nano(price):g} TON (+1 балл). Продам в "
+                        f"лучший ордер через {hold:g} мин (сейчас "
+                        f"{from_nano(o['priceMaxNanoTONs']):g}).", "buy")
+            self.after_pass(True, best, bal)
+            return "сделка"
         sold = self.sell(gid, h, o)
         if not sold and h.get("ready_at"):
             # The usual case on @mrkt: sale opens a minute after buying.

@@ -692,6 +692,7 @@ async def farm_screen(event, state, app: App, note=""):
             [("🎯 Цель", "fm:s:target"), ("💸 Бюджет", "fm:s:budget")],
             [("🏷 Макс. цена", "fm:s:max_price"), ("📉 Потеря/сделка", "fm:s:max_loss")],
             [("🗂 Коллекции", "fm:cols"), ("⏱ Пауза", "fm:s:interval")],
+            [(f"⌛ Держать перед продажей: {num(cfg['hold_min'])} мин", "fm:s:hold_min")],
             [("🏪 Выставлять непроданное: " + ("да" if cfg["list_fallback"] else "нет"), "fm:lf")],
             [("🔔 " + FARM_NOTIFY[cfg.get("notify", "some")], "fm:nt"), ("🔄 Обновить", "fm")],
             BACK]
@@ -1119,8 +1120,9 @@ def admin_router() -> Router:
         cfg = app.fcfg
         await show(cb, state,
                    "🎯 <b>Запустить фарм?</b>\n\n"
-                   f"• Будет покупать подарки до {num(cfg['max_price'])} TON и сразу продавать их "
-                   f"в чужие ордера, теряя не больше {num(cfg['max_loss'])} TON на сделке.\n"
+                   f"• Будет покупать подарки до {num(cfg['max_price'])} TON и через "
+                   f"{num(cfg['hold_min'])} мин продавать их в чужие ордера, теряя не больше "
+                   f"{num(cfg['max_loss'])} TON на сделке.\n"
                    f"• Остановится на {cfg['target']} баллах, при потере {num(cfg['budget'])} TON "
                    "или в конце ивента.\n"
                    "• На балансе @mrkt должно быть хотя бы столько TON, сколько стоит подарок.\n\n"
@@ -1163,7 +1165,10 @@ def admin_router() -> Router:
                                "(столько должно быть на балансе), например <code>5</code>:",
                   "max_loss": "📉 Максимальная потеря на одной сделке в TON, "
                               "например <code>0.15</code>:",
-                  "interval": "⏱ Пауза между сделками в секундах (минимум 20, к ней добавляются случайные 0–30 %):"}[f]
+                  "interval": "⏱ Пауза между сделками в секундах (минимум 20, к ней добавляются случайные 0–30 %):",
+                  "hold_min": "⌛ Сколько минут держать купленный подарок перед продажей в ордер "
+                              "(например <code>5</code>; <code>0</code> — продавать сразу, но тогда "
+                              "@mrkt замораживал деньги с продажи до конца ивента):"}[f]
         await ask_value(cb, state, f"fm.{f}", prompt, "fm")
 
     @r.callback_query(F.data == "fm:cols")
@@ -1292,7 +1297,7 @@ def admin_router() -> Router:
         key = parts[1] if len(parts) > 1 else ""
         try:
             val = float(raw)
-            if val < 0 or (val == 0 and key != "start"):
+            if val < 0 or (val == 0 and key not in ("start", "hold_min")):
                 raise ValueError
         except ValueError:
             try:
