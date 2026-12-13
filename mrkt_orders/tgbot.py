@@ -1131,7 +1131,7 @@ def admin_router() -> Router:
                                "(столько должно быть на балансе), например <code>5</code>:",
                   "max_loss": "📉 Максимальная потеря на одной сделке в TON, "
                               "например <code>0.15</code>:",
-                  "interval": "⏱ Пауза между сделками в секундах (минимум 5):"}[f]
+                  "interval": "⏱ Пауза между сделками в секундах (минимум 20, к ней добавляются случайные 0–30 %):"}[f]
         await ask_value(cb, state, f"fm.{f}", prompt, "fm")
 
     @r.callback_query(F.data == "fm:cols")
@@ -1296,7 +1296,7 @@ def admin_router() -> Router:
             return await ab_item_screen(msg, state, app, iid, "✅ Сохранено.")
         if field.startswith("fm."):
             if key in ("target", "interval"):
-                val = max(5 if key == "interval" else 1, int(val))
+                val = max(farm.MIN_INTERVAL if key == "interval" else 1, int(val))
             app.fcfg[key] = val
             farm.save(app.fcfg)
             return await farm_screen(msg, state, app, "✅ Сохранено.")

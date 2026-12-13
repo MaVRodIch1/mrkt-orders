@@ -30,13 +30,19 @@ FILE = config.ROOT / "farm.json"
 LEADERBOARD = "playhub_happy_new_gifts_tournament"
 EVENT_END = "2026-12-14T14:30:00Z"
 
+# The cheapest gift collections on @mrkt (floor ~7.2 TON in December 2026).
+CHEAP_COLLECTIONS = ("Xmas Stocking", "Easter Egg", "Lol Pop", "Lunar Snake",
+                     "Snake Box", "Instant Ramen")
+MIN_INTERVAL = 20
+VERSION = 2
+
 DEFAULTS = {
     "target": 310,          # stop at this many event points
-    "budget": 10.0,         # TON: max total loss (fees + spread) for the whole run
-    "max_price": 5.0,       # TON: never buy a gift dearer than this
-    "max_loss": 0.15,       # TON: max loss per deal
-    "collections": [],      # [] = all
-    "interval": 20,         # seconds between deals
+    "budget": 60.0,         # TON: max total loss (fees + spread) for the whole run
+    "max_price": 7.5,       # TON: never buy a gift dearer than this
+    "max_loss": 0.2,        # TON: max loss per deal (2 % fee on a 7.2 TON gift is 0.145)
+    "collections": list(CHEAP_COLLECTIONS),  # [] = all; names or titles
+    "interval": 20,         # seconds between deals: random 20–26 s
     "list_fallback": True,  # unsold gift after LIST_AFTER passes -> list at cost
     "max_held": 3,          # pause buying while this many gifts are stuck unsold
     "leaderboard": LEADERBOARD,
@@ -60,7 +66,12 @@ def load() -> dict:
         data = json.loads(FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    out = {**DEFAULTS, **(data if isinstance(data, dict) else {})}
+    data = data if isinstance(data, dict) else {}
+    if int(data.get("version") or 1) < VERSION:
+        # v1 defaults (5 TON max, 0.15 loss, all collections) can't buy ~7.2 TON gifts
+        for k in ("budget", "max_price", "max_loss", "collections", "interval"):
+            data.pop(k, None)
+    out = {**DEFAULTS, **data, "version": VERSION}
     out["stats"] = {**_stats(), **(out.get("stats") or {})}
     out["traded"] = list(out.get("traded") or [])
     out["held"] = dict(out.get("held") or {})
@@ -170,7 +181,7 @@ def settings_text(cfg: dict) -> str:
             f"🏷 Макс. цена подарка: {cfg['max_price']:g} TON\n"
             f"📉 Макс. потеря на сделке: {cfg['max_loss']:g} TON\n"
             f"🗂 Коллекции: {cols}\n"
-            f"⏱ Пауза между сделками: {cfg['interval']} с\n"
+            f"⏱ Пауза между сделками: {cfg['interval']}–{int(cfg['interval']) * 1.3:.0f} с (случайно)\n"
             f"🏪 Непроданное выставлять за цену покупки: "
             f"{'да' if cfg['list_fallback'] else 'нет'}")
 
@@ -198,9 +209,33 @@ class Farm:
                 self.min_sale = int(conf["minSalePrice"])
         except RuntimeError:
             pass
+        self.collections = self.resolve(cfg["collections"])
         st = cfg["stats"]
         if not st.get("started"):
             st["started"] = time.time()
+
+    def resolve(self, wanted) -> list:
+        """Collection titles or names -> internal names ("Lol Pop" -> "LolPop")."""
+        if not wanted:
+            return []
+        try:
+            known = self.cl.collections() or []
+        except RuntimeError:
+            return list(wanted)
+        key = lambda v: "".join(str(v or "").lower().split())  # noqa: E731
+        index = {}
+        for c in known:
+            if isinstance(c, dict) and c.get("name"):
+                index[key(c["name"])] = c["name"]
+                if c.get("title"):
+                    index[key(c["title"])] = c["name"]
+        out = [index[key(w)] for w in wanted if key(w) in index]
+        missing = [w for w in wanted if key(w) not in index]
+        if missing:
+            self.notify(f"⚠️ Не нашёл коллекции: {', '.join(missing)}", "error")
+        if not out:
+            raise Done("🏁 Ни одной из заданных коллекций нет в @mrkt — поправь список.")
+        return out
 
     # points / limits
 
@@ -250,7 +285,7 @@ class Farm:
         traded = set(cfg["traded"]) | set(cfg["held"])
         gifts, cursor = [], ""
         for _ in range(SCAN_PAGES):
-            page = self.cl.saling(cfg["collections"], count=20, cursor=cursor)
+            page = self.cl.saling(self.collections, count=20, cursor=cursor)
             batch = page.get("gifts") or []
             gifts.extend(batch)
             cursor = page.get("cursor")
@@ -400,7 +435,7 @@ class Farm:
         return "сделка"
 
     def pause(self) -> float:
-        base = max(5, int(self.cfg.get("interval") or 20))
+        base = max(MIN_INTERVAL, int(self.cfg.get("interval") or MIN_INTERVAL))
         return base + random.uniform(0, base * 0.3)
 
 
