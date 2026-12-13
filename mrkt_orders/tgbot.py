@@ -693,6 +693,8 @@ async def farm_screen(event, state, app: App, note=""):
             [("🏷 Макс. цена", "fm:s:max_price"), ("📉 Потеря/сделка", "fm:s:max_loss")],
             [("🗂 Коллекции", "fm:cols"), ("⏱ Пауза", "fm:s:interval")],
             [(f"⌛ Держать перед продажей: {num(cfg['hold_min'])} мин", "fm:s:hold_min")],
+            [("🔓 Только передаваемые: " + ("да" if cfg.get("transferable_only", True) else "нет"),
+              "fm:tr")],
             [("🏪 Выставлять непроданное: " + ("да" if cfg["list_fallback"] else "нет"), "fm:lf")],
             [("🔔 " + FARM_NOTIFY[cfg.get("notify", "some")], "fm:nt"), ("🔄 Обновить", "fm")],
             BACK]
@@ -1120,8 +1122,10 @@ def admin_router() -> Router:
         cfg = app.fcfg
         await show(cb, state,
                    "🎯 <b>Запустить фарм?</b>\n\n"
-                   f"• Будет покупать подарки до {num(cfg['max_price'])} TON и через "
-                   f"{num(cfg['hold_min'])} мин продавать их в чужие ордера, теряя не больше "
+                   f"• Будет покупать {'только передаваемые (без замка) ' if cfg.get('transferable_only', True) else ''}"
+                   f"подарки до {num(cfg['max_price'])} TON и "
+                   + (f"через {num(cfg['hold_min'])} мин " if cfg['hold_min'] else "сразу, как @mrkt разрешит, ")
+                   + f"продавать их в чужие ордера, теряя не больше "
                    f"{num(cfg['max_loss'])} TON на сделке.\n"
                    f"• Остановится на {cfg['target']} баллах, при потере {num(cfg['budget'])} TON "
                    "или в конце ивента.\n"
@@ -1142,12 +1146,14 @@ def admin_router() -> Router:
         await app.stop_farm()
         await farm_screen(cb, state, app, "⏹ Фарм остановлен.")
 
-    @r.callback_query(F.data.in_({"fm:lf", "fm:nt"}))
+    @r.callback_query(F.data.in_({"fm:lf", "fm:nt", "fm:tr"}))
     async def fm_toggle(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
         cfg = app.fcfg
         if cb.data == "fm:lf":
             cfg["list_fallback"] = not cfg["list_fallback"]
+        elif cb.data == "fm:tr":
+            cfg["transferable_only"] = not cfg.get("transferable_only", True)
         else:
             order = list(FARM_NOTIFY)
             cfg["notify"] = order[(order.index(cfg.get("notify", "some")) + 1) % len(order)]
@@ -1167,8 +1173,7 @@ def admin_router() -> Router:
                               "например <code>0.15</code>:",
                   "interval": "⏱ Пауза между сделками в секундах (минимум 20, к ней добавляются случайные 0–30 %):",
                   "hold_min": "⌛ Сколько минут держать купленный подарок перед продажей в ордер "
-                              "(например <code>5</code>; <code>0</code> — продавать сразу, но тогда "
-                              "@mrkt замораживал деньги с продажи до конца ивента):"}[f]
+                              "(<code>0</code> — сразу, как @mrkt разрешит, обычно через минуту):"}[f]
         await ask_value(cb, state, f"fm.{f}", prompt, "fm")
 
     @r.callback_query(F.data == "fm:cols")

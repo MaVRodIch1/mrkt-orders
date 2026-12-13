@@ -263,13 +263,15 @@ class MrktClient:
     # ── gifts on sale / own gifts ────────────────────────────────────────────
 
     def saling(self, collections=(), count: int = 20, cursor: str = "",
-               cheap_first: bool = True) -> dict:
+               cheap_first: bool = True, transferable: bool = False) -> dict:
         """Gifts listed for sale by others, cheapest first -> {gifts: [...], cursor}.
         Each gift: id, collectionName, modelName, backdropName, symbolName,
         salePrice (nanoTON), nextTransferDate, isMine, isOnSale, ..."""
         return self._post("/gifts/saling", {
             **GIFT_FILTERS, "isPremarket": False, "giftType": "Upgraded",
             "collectionNames": list(collections), "removeSelfSales": True,
+            # the app's «Передаваемые» chip: no transfer lock
+            "isTransferable": True if transferable else None,
             "ordering": "Price", "lowToHigh": bool(cheap_first), "query": None,
             "count": int(count), "cursor": cursor,
         }) or {}

@@ -35,7 +35,7 @@ EVENT_END = "2026-12-14T14:30:00Z"
 CHEAP_COLLECTIONS = ("Xmas Stocking", "Easter Egg", "Lol Pop", "Lunar Snake",
                      "Snake Box", "Instant Ramen")
 MIN_INTERVAL = 20
-VERSION = 3
+VERSION = 4
 
 DEFAULTS = {
     "target": 310,          # stop at this many event points
@@ -45,7 +45,8 @@ DEFAULTS = {
     "collections": list(CHEAP_COLLECTIONS),  # [] = all; names or titles
     "interval": 20,         # seconds between deals: random 20–26 s
     "list_fallback": True,  # unsold gift after LIST_AFTER passes -> list at cost
-    "hold_min": 5,          # minutes to keep a bought gift before selling it into an order
+    "transferable_only": True,  # skip locked gifts: @mrkt froze their sale money till unlock
+    "hold_min": 0,          # minutes to keep a bought gift before selling it into an order
     "max_held": 10,         # pause buying while this many gifts wait to be sold
     "leaderboard": LEADERBOARD,
     "running": False,
@@ -81,6 +82,8 @@ def load() -> dict:
             data.pop(k, None)
     if version < 3:
         data.pop("max_held", None)      # 3 is too few once gifts are held for minutes
+    if version < 4:
+        data.pop("hold_min", None)      # the freeze came from transfer-locked gifts, not timing
     out = {**DEFAULTS, **data, "version": VERSION}
     out["stats"] = {**_stats(), **(out.get("stats") or {})}
     out["traded"] = list(out.get("traded") or [])
@@ -132,6 +135,15 @@ def _date(v):
 
 def transfer_locked(g: dict) -> bool:
     d = _date(g.get("nextTransferDate"))
+    return bool(d and d > datetime.now(timezone.utc))
+
+
+def gift_locked(g: dict) -> bool:
+    """Transfer lock (e.g. gifts brought in from Tonnel: «4д 15ч 🔒»). Selling such a gift
+    froze the money until the lock ended, so the farm buys only gifts without one."""
+    if transfer_locked(g) or g.get("isLocked") or g.get("isLockedForSale"):
+        return True
+    d = _date(g.get("unlockDate"))
     return bool(d and d > datetime.now(timezone.utc))
 
 
@@ -205,6 +217,7 @@ def settings_text(cfg: dict) -> str:
             f"📉 Макс. потеря на сделке: {cfg['max_loss']:g} TON\n"
             f"🗂 Коллекции: {cols}\n"
             f"⏱ Пауза между сделками: {cfg['interval']}–{int(cfg['interval']) * 1.3:.0f} с (случайно)\n"
+            f"🔓 Только передаваемые (без замка): {'да' if cfg.get('transferable_only', True) else 'нет'}\n"
             f"⌛ Держать подарок перед продажей: {cfg['hold_min']:g} мин\n"
             f"🏪 Непроданное выставлять за цену покупки: "
             f"{'да' if cfg['list_fallback'] else 'нет'}")
@@ -315,15 +328,17 @@ class Farm:
         traded = set(cfg["traded"]) | set(cfg["held"])
         gifts, cursor = [], ""
         for _ in range(SCAN_PAGES):
-            batch, cursor = as_list(self.cl.saling(self.collections, count=20, cursor=cursor),
-                                    "gifts")
+            batch, cursor = as_list(self.cl.saling(
+                self.collections, count=20, cursor=cursor,
+                transferable=bool(cfg.get("transferable_only", True))), "gifts")
             gifts.extend(batch)
             if not cursor or len(batch) < 20 or \
                     int(batch[-1].get("salePrice") or 0) > max_price:
                 break
         gifts = [g for g in gifts if g.get("id") and g.get("salePrice")
                  and not g.get("isMine") and g["id"] not in traded
-                 and int(g["salePrice"]) <= max_price]
+                 and int(g["salePrice"]) <= max_price
+                 and not (cfg.get("transferable_only", True) and gift_locked(g))]
         self.scan = {"gifts": len(gifts), "matched": 0}
         out, books = [], 0
         for g in gifts:
