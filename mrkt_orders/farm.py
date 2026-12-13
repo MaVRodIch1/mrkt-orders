@@ -24,6 +24,7 @@ import json
 import math
 import random
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,10 +68,33 @@ FINISH_MAX = 7200       # farming over: sell the held gifts for up to 2 h, then 
 UNSURE_EVERY = 600      # purchases with an unclear outcome: ask @mrkt again every 10 min
 UNSURE_KEEP = 6 * 3600  # ...for 6 h
 UNSURE_CHECK = 30       # at most this many asked per check
+BAD_ORDER_FOR = 1800    # an order @mrkt would not fill (its creator has no TON): skip 30 min
 REPORT_EVERY = 3600     # progress report every hour
 SCAN_PAGES = 2          # 2 × 20 cheapest listings per pass
 MAX_BOOKS = 6           # order books fetched per pass (one per collection)
 AVG_LOSS = 0.143        # TON a deal costs on the cheapest gifts (fee + spread), as measured
+
+
+# Orders @mrkt refused to fill, e.g. INSUFFICIENT_ORDER_CREATOR_BALANCE: whoever placed the
+# order has no TON to pay for it, yet it stays listed and looks like the best deal — the farm
+# would keep buying gifts for it and never sell them. Shared by every account's farm in the
+# bot: one refused sale is enough for all of them to skip that order.
+_bad_orders: dict = {}          # order id -> skip until
+_bad_lock = threading.Lock()
+
+
+def mark_bad_order(order_id):
+    if order_id:
+        with _bad_lock:
+            _bad_orders[order_id] = time.time() + BAD_ORDER_FOR
+
+
+def bad_orders() -> set:
+    now = time.time()
+    with _bad_lock:
+        for k in [k for k, until in _bad_orders.items() if until <= now]:
+            del _bad_orders[k]
+        return set(_bad_orders)
 
 
 def _stats():
@@ -496,7 +520,7 @@ class Farm:
         cfg = self.cfg
         max_price = to_nano(cfg["max_price"])
         other = self.others()
-        self.skip_orders = set(other.get("orders") or ())
+        self.skip_orders = set(other.get("orders") or ()) | bad_orders()
         traded = set(cfg["traded"]) | set(cfg["held"]) | set(other.get("gifts") or ())
         gifts, cursor = [], ""
         for _ in range(SCAN_PAGES):
@@ -545,6 +569,8 @@ class Farm:
                 h["ready_at"] = time.time() + SALE_COOLDOWN
                 h.setdefault("cooldown_since", time.time())
             else:
+                if "ORDER" in str(e):        # the order's fault (error code), not the gift's
+                    mark_bad_order(order.get("id"))
                 self._books.pop(order.get("collectionName"), None)
             return False
         count_sale(self.cfg, int(h.get("cost") or 0), self.proceeds(order))
@@ -628,7 +654,7 @@ class Farm:
         self.save()
 
     def handle_held(self):
-        self.skip_orders = set(self.others().get("orders") or ())
+        self.skip_orders = set(self.others().get("orders") or ()) | bad_orders()
         self.ghosts = []
         self._handle_held()
         if self.ghosts:
@@ -911,8 +937,12 @@ class Farm:
                         f"({'−' if cost >= 0 else '+'}{from_nano(abs(cost)):.3f}). Баллы ≈ {pts}",
                         "buy")
         else:
-            self.notify(f"🛒 {title}: купил за {from_nano(price):g} TON, ордер уже ушёл — "
-                        f"продам позже. ({h.get('last_error', '')[:120]})", "buy")
+            err = h.get("last_error", "")
+            why = ("у того, кто поставил ордер, не хватает TON, чтобы за него заплатить — "
+                   "такой ордер теперь пропускаю" if "INSUFFICIENT_ORDER_CREATOR_BALANCE" in err
+                   else "ордер уже ушёл")
+            self.notify(f"🛒 {title}: купил за {from_nano(price):g} TON (+1 балл), но продать "
+                        f"сразу не вышло: {why}. Продам в другой ордер. ({err[:120]})", "buy")
         self.save()
         self.after_pass(True, best, bal)
         return "сделка"
