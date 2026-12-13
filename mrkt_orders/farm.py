@@ -70,10 +70,13 @@ UNSURE_CHECK = 30       # at most this many asked per check
 REPORT_EVERY = 3600     # progress report every hour
 SCAN_PAGES = 2          # 2 × 20 cheapest listings per pass
 MAX_BOOKS = 6           # order books fetched per pass (one per collection)
+AVG_LOSS = 0.143        # TON a deal costs on the cheapest gifts (fee + spread), as measured
 
 
 def _stats():
-    return {"deals": 0, "spent": 0, "received": 0, "points": None,
+    # lost / sold: what the sold gifts cost minus what their sales brought, and how many
+    # were sold — the budget is counted from these. spent / received are only totals.
+    return {"deals": 0, "spent": 0, "received": 0, "lost": 0, "sold": 0, "points": None,
             "start_points": None, "finish": None, "started": None}
 
 
@@ -102,11 +105,32 @@ def load(file=None) -> dict:
     if version < 4:
         data.pop("hold_min", None)      # the freeze came from transfer-locked gifts, not timing
     out = {**DEFAULTS, **data, "version": VERSION, "_file": str(file)}
-    out["stats"] = {**_stats(), **(out.get("stats") or {})}
+    stored = out.get("stats") if isinstance(out.get("stats"), dict) else {}
+    out["stats"] = {**_stats(), **stored}
     out["traded"] = list(out.get("traded") or [])
     out["held"] = dict(out.get("held") or {})
     out["unsure"] = dict(out.get("unsure") or {})   # purchases not known to be ours (yet)
+    if "lost" not in stored:
+        migrate_loss(out)
     return out
+
+
+def migrate_loss(cfg: dict):
+    """Files from before the lost / sold counters: the loss came from the totals,
+    spent − received − price of the gifts in hand. Those totals could go wrong: a run started
+    with gifts in hand counted them as free, and when such gifts were later dropped as
+    «not ours», their price was taken off once more — the loss came out as a big «profit».
+    A loss below −0.5 TON cannot be real (every deal pays the 2 % fee), so then it is
+    estimated from the number of sold deals."""
+    st = cfg["stats"]
+    inflight = sum(int(h.get("cost") or 0) for h in cfg["held"].values())
+    old = int(st.get("spent") or 0) - int(st.get("received") or 0) - inflight
+    st["sold"] = max(0, int(st.get("deals") or 0) - len(cfg["held"]))
+    if old >= -to_nano(0.5):
+        st["lost"] = old
+    else:
+        st["lost"] = st["sold"] * to_nano(AVG_LOSS)
+        st["lost_est"] = True
 
 
 def save(cfg: dict) -> str | None:
@@ -116,8 +140,8 @@ def save(cfg: dict) -> str | None:
 
 def reset_stats(cfg: dict):
     """New run: counters from zero. Traded ids and held gifts are kept; the held gifts
-    are already paid for, so they count as spent — otherwise loss() would come out
-    negative by their price and the budget would stop guarding."""
+    are already paid for, so they count as spent (only a total now: the loss is counted
+    per sold gift, see loss)."""
     cfg["stats"] = _stats()
     cfg["stats"]["spent"] = sum(int(h.get("cost") or 0) for h in cfg["held"].values())
 
@@ -219,10 +243,17 @@ def best_order(book: list, g: dict, skip=frozenset()) -> dict | None:
 
 
 def loss(cfg: dict) -> int:
-    """Realised loss in nanoTON: paid for closed deals minus what came back."""
+    """Realised loss in nanoTON: for every sold gift, its price minus what the sale brought.
+    Gifts still in hand, purchases undone (someone else got the gift) and restarts do
+    not change it."""
+    return int(cfg["stats"].get("lost") or 0)
+
+
+def count_sale(cfg: dict, cost: int, got: int):
     st = cfg["stats"]
-    inflight = sum(int(h.get("cost") or 0) for h in cfg["held"].values())
-    return int(st["spent"]) - int(st["received"]) - inflight
+    st["received"] = int(st.get("received") or 0) + got
+    st["lost"] = int(st.get("lost") or 0) + int(cost) - int(got)
+    st["sold"] = int(st.get("sold") or 0) + 1
 
 
 def summary(cfg: dict) -> str:
@@ -230,8 +261,10 @@ def summary(cfg: dict) -> str:
     pts = st.get("points")
     pts_s = "?" if pts is None else str(pts)
     lost = from_nano(loss(cfg))
-    per = f", ≈{abs(lost) / st['deals']:.3f} TON за сделку" if st["deals"] else ""
-    money = (f"Потрачено на комиссии и спред: {lost:.3f} TON из {cfg['budget']:g}{per}"
+    sold = int(st.get("sold") or 0)
+    per = f", ≈{abs(lost) / sold:.3f} TON за сделку" if sold else ""
+    approx = "≈" if st.get("lost_est") else ""      # older deals estimated, see migrate_loss
+    money = (f"Потрачено на комиссии и спред: {approx}{lost:.3f} TON из {cfg['budget']:g}{per}"
              if lost >= 0 else f"Заработано на сделках: {-lost:.3f} TON{per}")
     held = len(cfg["held"])
     return (f"Баллы: {pts_s} / {cfg['target']}\n"
@@ -514,8 +547,7 @@ class Farm:
             else:
                 self._books.pop(order.get("collectionName"), None)
             return False
-        got = self.proceeds(order)
-        self.cfg["stats"]["received"] += got
+        count_sale(self.cfg, int(h.get("cost") or 0), self.proceeds(order))
         self.cfg["held"].pop(gid, None)
         return True
 
@@ -617,8 +649,7 @@ class Farm:
                 except RuntimeError:
                     continue
                 if g and g.get("isMine") is False:
-                    got = int(int(h["listed"]) * (1 - self.fee))
-                    cfg["stats"]["received"] += got
+                    count_sale(cfg, cost, int(int(h["listed"]) * (1 - self.fee)))
                     cfg["held"].pop(gid, None)
                     self.notify(f"💰 Продан выставленный {h.get('title', gid)} "
                                 f"за {from_nano(h['listed']):g} TON", "buy")
