@@ -17,6 +17,7 @@ import json
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 from . import config
 from .client import MrktClient, from_nano, to_nano
@@ -27,12 +28,15 @@ DEFAULTS = {"interval": 15, "step": 0.01, "items": [], "running": False, "notify
 
 # ── storage ──────────────────────────────────────────────────────────────────
 
-def load() -> dict:
+def load(file=None) -> dict:
+    """Settings and items from autobid.json, or from an account's own file."""
+    file = file or FILE
     try:
-        data = json.loads(FILE.read_text(encoding="utf-8"))
+        data = json.loads(file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
     out = {**DEFAULTS, **(data if isinstance(data, dict) else {})}
+    out["_file"] = str(file)
     out["items"] = [i for i in out.get("items") or [] if isinstance(i, dict) and i.get("collection")]
     for i in out["items"]:
         i.setdefault("id", uuid.uuid4().hex[:8])
@@ -45,7 +49,10 @@ def load() -> dict:
 
 
 def save(cfg: dict):
-    FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    file = Path(cfg.get("_file") or FILE)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    data = {k: v for k, v in cfg.items() if k != "_file"}
+    file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def new_item(collection, model=None, backdrop=None, symbol=None, qty=1, max_price=None,
@@ -109,10 +116,12 @@ def target_price(item: dict, foreign_best: int | None, step: int, min_price: int
 class AutoBid:
     """notify(text, kind): kind is "move" (price change), "buy", "error" or "info"."""
 
-    def __init__(self, cl: MrktClient, cfg: dict, notify=None):
+    def __init__(self, cl: MrktClient, cfg: dict, notify=None, others=None):
         self.cl = cl
         self.cfg = cfg
         self.log = notify or _log
+        # () -> order ids of our other accounts: never outbid ourselves
+        self.others = others or (lambda: set())
         self.step = to_nano(cfg.get("step") or 0.01)
         limits = {}
         try:
@@ -163,7 +172,7 @@ class AutoBid:
 
         book = self.cl.orders(item["collection"], item.get("model"),
                               item.get("backdrop"), item.get("symbol"))
-        ours = set(mine) | set(item["orders"])
+        ours = set(mine) | set(item["orders"]) | set(self.others())
         foreign = [o for o in book if _same_attrs(o, item) and not o.get("isMine")
                    and o.get("id") not in ours and MrktClient.is_active(o)]
         best = max((int(o.get("priceMaxNanoTONs") or 0) for o in foreign), default=None)

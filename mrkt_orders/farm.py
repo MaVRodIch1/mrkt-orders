@@ -23,6 +23,7 @@ import math
 import random
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from . import config
 from .client import MrktClient, from_nano, parse_time, to_nano
@@ -69,9 +70,16 @@ def _stats():
 
 # ── storage ──────────────────────────────────────────────────────────────────
 
-def load() -> dict:
+# What "apply to all accounts" copies; the rest (stats, traded, held, running) is per account.
+SETTINGS = ("target", "budget", "max_price", "max_loss", "collections", "interval",
+            "list_fallback", "transferable_only", "hold_min", "max_held", "notify")
+
+
+def load(file=None) -> dict:
+    """Settings and state from farm.json, or from an account's own file."""
+    file = file or FILE
     try:
-        data = json.loads(FILE.read_text(encoding="utf-8"))
+        data = json.loads(file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
     data = data if isinstance(data, dict) else {}
@@ -84,7 +92,7 @@ def load() -> dict:
         data.pop("max_held", None)      # 3 is too few once gifts are held for minutes
     if version < 4:
         data.pop("hold_min", None)      # the freeze came from transfer-locked gifts, not timing
-    out = {**DEFAULTS, **data, "version": VERSION}
+    out = {**DEFAULTS, **data, "version": VERSION, "_file": str(file)}
     out["stats"] = {**_stats(), **(out.get("stats") or {})}
     out["traded"] = list(out.get("traded") or [])
     out["held"] = dict(out.get("held") or {})
@@ -92,7 +100,10 @@ def load() -> dict:
 
 
 def save(cfg: dict):
-    FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    file = Path(cfg.get("_file") or FILE)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    data = {k: v for k, v in cfg.items() if k != "_file"}
+    file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def reset_stats(cfg: dict):

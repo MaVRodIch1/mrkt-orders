@@ -6,7 +6,8 @@ one-time PIN printed in the console. The trading account is added from the bot:
 phone number -> login code on an inline keypad (a code sent as a chat message is
 burnt by Telegram) -> 2FA password, or by uploading a Telethon .session file.
 Several accounts can be added at once: a list of phone numbers (logged in one after
-another) or several .session files / a .zip archive of them.
+another) or several .session files / a .zip archive of them. Every account runs its own
+auto-outbid and farming at the same time; the menu buttons work with the selected one.
 """
 import asyncio
 import html
@@ -16,6 +17,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import traceback
@@ -41,6 +43,7 @@ from .tg import _client, session_user
 
 log = logging.getLogger("mrkt_orders.bot")
 ACCOUNTS_FILE = config.SESSIONS_DIR / "accounts.json"
+STATE_DIR = config.ROOT / "accounts"    # each account's auto-outbid and farm: <session>.autobid.json
 PER_PAGE = 24
 SESSION_MAX = 5_000_000     # one .session file
 ZIP_MAX = 20_000_000        # Bot API download limit
@@ -195,13 +198,33 @@ def account_label(path: Path | None) -> str:
     return load_accounts().get(path.name) or path.stem
 
 
+def load_state(mod, path: Path, kind: str, template: dict | None = None) -> dict:
+    """An account's autobid / farm file. The selected account takes over the old shared
+    autobid.json / farm.json once; a new account starts with the farm settings of
+    the selected one (template) and its own empty stats."""
+    file = STATE_DIR / f"{path.stem}.{kind}.json"
+    if not file.exists():
+        cur = current_session()
+        if mod.FILE.exists() and cur and cur.resolve() == path.resolve():
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(mod.FILE, file)
+            mod.FILE.replace(mod.FILE.with_name(mod.FILE.name + ".bak"))
+        else:
+            cfg = mod.load(file)
+            cfg["running"] = False
+            if template:
+                cfg.update({k: (list(v) if isinstance(v, list) else v) for k, v in template.items()})
+            return cfg
+    return mod.load(file)
+
+
 def same_attrs(o: dict, spec: dict) -> bool:
     return autobid._same_attrs(o, spec)
 
 
-def foreign_orders(book: list, spec: dict) -> list:
+def foreign_orders(book: list, spec: dict, own: set = frozenset()) -> list:
     return [o for o in book if same_attrs(o, spec) and not o.get("isMine")
-            and MrktClient.is_active(o)]
+            and o.get("id") not in own and MrktClient.is_active(o)]
 
 
 def order_left(o: dict) -> int:
@@ -210,26 +233,262 @@ def order_left(o: dict) -> int:
 
 # ── app state ────────────────────────────────────────────────────────────────
 
+class Account:
+    """One trading account: its own @mrkt client, auto-outbid and farming.
+    Every account runs on its own; the menu buttons work with the selected one."""
+
+    def __init__(self, app: "App", path: Path):
+        self.app = app
+        self.path = path
+        self.cl = None
+        self._cl_lock = asyncio.Lock()
+        self.cfg = load_state(autobid, path, "autobid")
+        self.task: asyncio.Task | None = None
+        self.stop_event = asyncio.Event()
+        self.fcfg = load_state(farm, path, "farm", app.farm_template())
+        self.ftask: asyncio.Task | None = None
+        self.fstop = asyncio.Event()
+
+    @property
+    def label(self) -> str:
+        return account_label(self.path)
+
+    @property
+    def short(self) -> str:
+        return self.label.split(" · id")[0]
+
+    def tag(self, text: str) -> str:
+        """Prefix notifications with the account when there are several."""
+        return f"[{self.short}] {text}" if len(self.app.accounts) > 1 else text
+
+    # @mrkt client
+    async def client(self):
+        async with self._cl_lock:
+            if self.cl is None:
+                if not self.path.exists():
+                    raise NoAccount()
+                raw = await asyncio.to_thread(connect, str(self.path), os.getenv("API_ID"),
+                                              os.getenv("API_HASH"), os.getenv("MRKT_PROXY"))
+                self.cl = Locked(raw)
+            return self.cl
+
+    async def call(self, name: str, *a, **kw):
+        cl = await self.client()
+        return await asyncio.to_thread(getattr(cl, name), *a, **kw)
+
+    # notifications (called from worker threads)
+    def notify(self, text: str, kind: str):
+        mode = self.cfg.get("notify", "all")
+        if mode == "buys" and kind in ("move", "info"):
+            return
+        if mode == "off" and kind != "buy":
+            return
+        self.app._push(self.tag(text), kind)
+
+    def farm_notify(self, text: str, kind: str):
+        """"some": every 10th deal with a summary."""
+        mode = self.fcfg.get("notify", "some")
+        if kind == "buy" and mode != "all":
+            deals = self.fcfg["stats"]["deals"]
+            if mode == "off" or deals % 10:
+                return
+            text = f"{text}\n\n{farm.summary(self.fcfg)}"
+        elif kind in ("move", "info") and mode != "all":
+            return
+        elif kind == "report" and mode == "off":
+            return
+        # "status" (first pass, no deals for a while) always goes through
+        self.app._push(self.tag(text), kind)
+
+    async def send(self, text: str, markup=None):
+        await self.app.send_all(esc(self.tag("")) + text, markup)
+
+    # auto-outbid
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    async def start_autobid(self, resumed=False) -> str | None:
+        if self.running:
+            return None
+        if not autobid.has_work(self.cfg):
+            return "Нет включённых позиций с некупленным количеством."
+        try:
+            await self.client()
+        except NoAccount:
+            return "Сначала добавь торгующий аккаунт."
+        self.stop_event = asyncio.Event()
+        self.cfg["running"] = True
+        autobid.save(self.cfg)
+        self.task = asyncio.create_task(self._autobid_loop())
+        if resumed:
+            await self.send("🤖 Авто-перебив снова запущен после перезапуска бота.")
+        return None
+
+    async def _autobid_loop(self):
+        try:
+            cl = await self.client()
+            bot = await asyncio.to_thread(autobid.AutoBid, cl, self.cfg, self.notify,
+                                          lambda: self.app.own_order_ids(exclude=self))
+            while not self.stop_event.is_set():
+                try:
+                    await asyncio.to_thread(bot.tick)
+                except RuntimeError as e:
+                    self.notify(f"❌ {e}", "error")
+                if not autobid.has_work(self.cfg):
+                    self.cfg["running"] = False
+                    autobid.save(self.cfg)
+                    await self.send("🏁 Авто-перебив: всё куплено, остановлен.")
+                    return
+                try:
+                    await asyncio.wait_for(self.stop_event.wait(),
+                                           timeout=max(3, int(self.cfg.get("interval") or 15)))
+                except asyncio.TimeoutError:
+                    pass
+        except Exception as e:
+            log.exception("autobid loop")
+            self.cfg["running"] = False
+            autobid.save(self.cfg)
+            await self.send(f"❌ Авто-перебив остановлен из-за ошибки: {esc(e)}")
+
+    async def stop_autobid(self, cancel_orders: bool) -> int:
+        """Stop after the current pass; optionally cancel the orders it placed."""
+        self.stop_event.set()
+        if self.task:
+            try:
+                await self.task
+            except Exception:
+                pass
+        self.task = None
+        self.cfg["running"] = False
+        cancelled = 0
+        if cancel_orders:
+            mine = {o.get("id"): o for o in await self.call("my_orders", 100)}
+            for it in self.cfg["items"]:
+                o = mine.get(it.get("current"))
+                if o and MrktClient.is_active(o):
+                    try:
+                        await self.call("cancel_order", o["id"])
+                        cancelled += 1
+                    except RuntimeError as e:
+                        await self.send(f"❌ {esc(autobid.title(it))}: {esc(e)}")
+                it["current"] = None
+        autobid.save(self.cfg)
+        return cancelled
+
+    # points farming
+    @property
+    def farming(self) -> bool:
+        return self.ftask is not None and not self.ftask.done()
+
+    async def start_farm(self, resumed=False) -> str | None:
+        if self.farming:
+            return None
+        try:
+            await self.client()
+        except NoAccount:
+            return "Сначала добавь торгующий аккаунт."
+        self.fstop = asyncio.Event()
+        if not resumed:
+            farm.reset_stats(self.fcfg)
+        self.fcfg["running"] = True
+        farm.save(self.fcfg)
+        self.ftask = asyncio.create_task(self._farm_loop())
+        if resumed:
+            await self.send("🎯 Фарм баллов снова запущен после перезапуска бота.")
+        return None
+
+    async def _farm_loop(self):
+        cfg = self.fcfg
+        try:
+            cl = await self.client()
+            try:
+                fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify)
+            except farm.Done as e:
+                cfg["running"] = False
+                farm.save(cfg)
+                await self.send(esc(e), kb([("🎯 Фарм баллов", "fm")]))
+                return
+            fails = 0
+            while not self.fstop.is_set():
+                try:
+                    await asyncio.to_thread(fm.tick)
+                except farm.Done as e:
+                    cfg["running"] = False
+                    farm.save(cfg)
+                    await self.send(f"{esc(e)}\n\n{esc(farm.summary(cfg))}",
+                                    kb([("🎯 Фарм баллов", "fm")]))
+                    return
+                except RuntimeError as e:
+                    self.farm_notify(f"❌ Фарм: {e}", "error")
+                except Exception as e:
+                    # Unexpected answer shape etc.: report where, retry, give up after 5 in a row.
+                    log.exception("farm tick")
+                    fails += 1
+                    if fails >= 5:
+                        raise
+                    self.farm_notify(f"⚠️ Фарм: {type(e).__name__}: {e}{where(e)} — пробую дальше",
+                                     "error")
+                else:
+                    fails = 0
+                farm.save(cfg)
+                try:
+                    await asyncio.wait_for(self.fstop.wait(), timeout=fm.pause())
+                except asyncio.TimeoutError:
+                    pass
+        except Exception as e:
+            log.exception("farm loop")
+            cfg["running"] = False
+            farm.save(cfg)
+            await self.send(f"❌ Фарм остановлен из-за ошибки: {esc(type(e).__name__)}: "
+                            f"{esc(e)}{esc(where(e))}")
+
+    async def stop_farm(self):
+        self.fstop.set()
+        if self.ftask:
+            try:
+                await self.ftask
+            except Exception:
+                pass
+        self.ftask = None
+        self.fcfg["running"] = False
+        farm.save(self.fcfg)
+
+    async def stop_all(self):
+        if self.running:
+            await self.stop_autobid(cancel_orders=False)
+        if self.farming:
+            await self.stop_farm()
+
+    async def cancel_item_order(self, it: dict):
+        if not it.get("current"):
+            return
+        try:
+            mine = {o.get("id"): o for o in await self.call("my_orders", 100)}
+            o = mine.get(it["current"])
+            if o and MrktClient.is_active(o):
+                await self.call("cancel_order", o["id"])
+        except (RuntimeError, NoAccount):
+            pass
+        it["current"] = None
+
+
 class App:
     def __init__(self, bot: Bot):
         self.bot = bot
         self.loop: asyncio.AbstractEventLoop | None = None
-        self.cl = None
-        self._cl_lock = asyncio.Lock()
+        self.accounts: dict[str, Account] = {}   # session file name -> Account
         self.collections = None
         self.attr_cache: dict = {}
         self.limits: dict | None = None
-        self.cfg = autobid.load()
-        self.task: asyncio.Task | None = None
-        self.stop_event = asyncio.Event()
         self.login: dict | None = None
         self.bulk: dict | None = None       # phone numbers queued for login
         self.add_lock = asyncio.Lock()      # uploaded files are checked one at a time
         self.pin: str | None = None
         self._sent: dict = {}
-        self.fcfg = farm.load()
-        self.ftask: asyncio.Task | None = None
-        self.fstop = asyncio.Event()
+        self._nocfg: dict | None = None
+        self._nofcfg: dict | None = None
+        self.sync_accounts()
 
     # owners
     @staticmethod
@@ -240,28 +499,121 @@ class App:
         ids = self.admins() | {uid}
         config.save_env({"ADMIN_IDS": ",".join(str(i) for i in sorted(ids))})
 
-    # @mrkt client
+    # accounts
+    def sync_accounts(self):
+        """An Account for every session file; the selected one first (it takes over the
+        settings of the single-account version)."""
+        cur = current_session()
+        files = session_files()
+        if cur:
+            files.sort(key=lambda f: f.resolve() != cur.resolve())
+        for f in files:
+            self.account(f)
+
+    def account(self, path: Path) -> Account:
+        acc = self.accounts.get(path.name)
+        if acc is None:
+            acc = self.accounts[path.name] = Account(self, path)
+        return acc
+
+    def all_accounts(self) -> list[Account]:
+        self.sync_accounts()
+        return [self.accounts[f.name] for f in session_files() if f.name in self.accounts]
+
+    async def forget(self, path: Path):
+        acc = self.accounts.pop(path.name, None)
+        if acc:
+            await acc.stop_all()
+
+    @property
+    def cur(self) -> Account | None:
+        """The selected account: the menu buttons work with it."""
+        p = current_session()
+        return self.account(p) if p else None
+
+    def need(self) -> Account:
+        acc = self.cur
+        if not acc:
+            raise NoAccount()
+        return acc
+
+    def farm_template(self) -> dict | None:
+        """Farm settings a new account starts with: those of the selected account."""
+        p = current_session()
+        acc = self.accounts.get(p.name) if p else None
+        return {k: acc.fcfg[k] for k in farm.SETTINGS if k in acc.fcfg} if acc else None
+
+    def own_order_ids(self, exclude: Account | None = None) -> set:
+        ids = set()
+        for acc in list(self.accounts.values()):
+            if acc is exclude:
+                continue
+            for it in list(acc.cfg["items"]):
+                ids.update(list(it.get("orders") or {}))
+                if it.get("current"):
+                    ids.add(it["current"])
+        return ids
+
+    # the selected account's state, for the screens
+    @property
+    def cfg(self) -> dict:
+        if self.cur:
+            return self.cur.cfg
+        if self._nocfg is None:
+            self._nocfg = autobid.load()
+        return self._nocfg
+
+    @property
+    def fcfg(self) -> dict:
+        if self.cur:
+            return self.cur.fcfg
+        if self._nofcfg is None:
+            self._nofcfg = farm.load()
+        return self._nofcfg
+
+    @property
+    def running(self) -> bool:
+        return bool(self.cur and self.cur.running)
+
+    @property
+    def farming(self) -> bool:
+        return bool(self.cur and self.cur.farming)
+
     async def client(self):
-        async with self._cl_lock:
-            if self.cl is None:
-                sess = current_session()
-                if not sess:
-                    raise NoAccount()
-                raw = await asyncio.to_thread(connect, str(sess), os.getenv("API_ID"),
-                                              os.getenv("API_HASH"), os.getenv("MRKT_PROXY"))
-                self.cl = Locked(raw)
-            return self.cl
+        return await self.need().client()
 
     async def call(self, name: str, *a, **kw):
-        cl = await self.client()
-        return await asyncio.to_thread(getattr(cl, name), *a, **kw)
+        return await self.need().call(name, *a, **kw)
+
+    async def start_autobid(self, resumed=False) -> str | None:
+        if not self.cur:
+            return "Сначала добавь торгующий аккаунт."
+        return await self.cur.start_autobid(resumed)
+
+    async def stop_autobid(self, cancel_orders: bool) -> int:
+        return await self.need().stop_autobid(cancel_orders)
+
+    async def start_farm(self, resumed=False) -> str | None:
+        if not self.cur:
+            return "Сначала добавь торгующий аккаунт."
+        return await self.cur.start_farm(resumed)
+
+    async def stop_farm(self):
+        await self.need().stop_farm()
+
+    async def cancel_item_order(self, it: dict):
+        if self.cur:
+            await self.cur.cancel_item_order(it)
 
     def reset_client(self):
-        self.cl = None
+        """New proxy etc.: reconnect every account on its next request."""
+        for acc in self.accounts.values():
+            acc.cl = None
         self.collections = None
         self.attr_cache = {}
         self.limits = None
 
+    # market data (the same for every account)
     async def get_collections(self) -> list:
         if self.collections is None:
             data = await self.call("collections") or []
@@ -294,30 +646,6 @@ class App:
             except Exception as e:
                 log.warning("send to %s failed: %s", uid, e)
 
-    def notify(self, text: str, kind: str):
-        """Called from the auto-outbid thread."""
-        mode = self.cfg.get("notify", "all")
-        if mode == "buys" and kind in ("move", "info"):
-            return
-        if mode == "off" and kind != "buy":
-            return
-        self._push(text, kind)
-
-    def farm_notify(self, text: str, kind: str):
-        """Called from the farming thread. "some": every 10th deal with a summary."""
-        mode = self.fcfg.get("notify", "some")
-        if kind == "buy" and mode != "all":
-            deals = self.fcfg["stats"]["deals"]
-            if mode == "off" or deals % 10:
-                return
-            text = f"{text}\n\n{farm.summary(self.fcfg)}"
-        elif kind in ("move", "info") and mode != "all":
-            return
-        elif kind == "report" and mode == "off":
-            return
-        # "status" (first pass, no deals for a while) always goes through
-        self._push(text, kind)
-
     def _push(self, text: str, kind: str):
         if kind == "error":
             # The same error every 15 s (e.g. no balance) — at most once per 10 min.
@@ -327,168 +655,6 @@ class App:
             self._sent[text] = now
         if self.loop:
             asyncio.run_coroutine_threadsafe(self.send_all(esc(text)), self.loop)
-
-    # auto-outbid
-    @property
-    def running(self) -> bool:
-        return self.task is not None and not self.task.done()
-
-    async def start_autobid(self, resumed=False) -> str | None:
-        if self.running:
-            return None
-        if not autobid.has_work(self.cfg):
-            return "Нет включённых позиций с некупленным количеством."
-        try:
-            await self.client()
-        except NoAccount:
-            return "Сначала добавь торгующий аккаунт."
-        self.stop_event = asyncio.Event()
-        self.cfg["running"] = True
-        autobid.save(self.cfg)
-        self.task = asyncio.create_task(self._autobid_loop())
-        if resumed:
-            await self.send_all("🤖 Авто-перебив снова запущен после перезапуска бота.")
-        return None
-
-    async def _autobid_loop(self):
-        try:
-            cl = await self.client()
-            bot = await asyncio.to_thread(autobid.AutoBid, cl, self.cfg, self.notify)
-            while not self.stop_event.is_set():
-                try:
-                    await asyncio.to_thread(bot.tick)
-                except RuntimeError as e:
-                    self.notify(f"❌ {e}", "error")
-                if not autobid.has_work(self.cfg):
-                    self.cfg["running"] = False
-                    autobid.save(self.cfg)
-                    await self.send_all("🏁 Авто-перебив: всё куплено, остановлен.")
-                    return
-                try:
-                    await asyncio.wait_for(self.stop_event.wait(),
-                                           timeout=max(3, int(self.cfg.get("interval") or 15)))
-                except asyncio.TimeoutError:
-                    pass
-        except Exception as e:
-            log.exception("autobid loop")
-            self.cfg["running"] = False
-            autobid.save(self.cfg)
-            await self.send_all(f"❌ Авто-перебив остановлен из-за ошибки: {esc(e)}")
-
-    async def stop_autobid(self, cancel_orders: bool) -> int:
-        """Stop after the current pass; optionally cancel the orders it placed."""
-        self.stop_event.set()
-        if self.task:
-            try:
-                await self.task
-            except Exception:
-                pass
-        self.task = None
-        self.cfg["running"] = False
-        cancelled = 0
-        if cancel_orders:
-            mine = {o.get("id"): o for o in await self.call("my_orders", 100)}
-            for it in self.cfg["items"]:
-                o = mine.get(it.get("current"))
-                if o and MrktClient.is_active(o):
-                    try:
-                        await self.call("cancel_order", o["id"])
-                        cancelled += 1
-                    except RuntimeError as e:
-                        await self.send_all(f"❌ {esc(autobid.title(it))}: {esc(e)}")
-                it["current"] = None
-        autobid.save(self.cfg)
-        return cancelled
-
-    # points farming
-    @property
-    def farming(self) -> bool:
-        return self.ftask is not None and not self.ftask.done()
-
-    async def start_farm(self, resumed=False) -> str | None:
-        if self.farming:
-            return None
-        try:
-            await self.client()
-        except NoAccount:
-            return "Сначала добавь торгующий аккаунт."
-        self.fstop = asyncio.Event()
-        if not resumed:
-            farm.reset_stats(self.fcfg)
-        self.fcfg["running"] = True
-        farm.save(self.fcfg)
-        self.ftask = asyncio.create_task(self._farm_loop())
-        if resumed:
-            await self.send_all("🎯 Фарм баллов снова запущен после перезапуска бота.")
-        return None
-
-    async def _farm_loop(self):
-        cfg = self.fcfg
-        try:
-            cl = await self.client()
-            try:
-                fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify)
-            except farm.Done as e:
-                cfg["running"] = False
-                farm.save(cfg)
-                await self.send_all(esc(e), kb([("🎯 Фарм баллов", "fm")]))
-                return
-            fails = 0
-            while not self.fstop.is_set():
-                try:
-                    await asyncio.to_thread(fm.tick)
-                except farm.Done as e:
-                    cfg["running"] = False
-                    farm.save(cfg)
-                    await self.send_all(f"{esc(e)}\n\n{esc(farm.summary(cfg))}",
-                                        kb([("🎯 Фарм баллов", "fm")]))
-                    return
-                except RuntimeError as e:
-                    self.farm_notify(f"❌ Фарм: {e}", "error")
-                except Exception as e:
-                    # Unexpected answer shape etc.: report where, retry, give up after 5 in a row.
-                    log.exception("farm tick")
-                    fails += 1
-                    if fails >= 5:
-                        raise
-                    self.farm_notify(f"⚠️ Фарм: {type(e).__name__}: {e}{where(e)} — пробую дальше",
-                                     "error")
-                else:
-                    fails = 0
-                farm.save(cfg)
-                try:
-                    await asyncio.wait_for(self.fstop.wait(), timeout=fm.pause())
-                except asyncio.TimeoutError:
-                    pass
-        except Exception as e:
-            log.exception("farm loop")
-            cfg["running"] = False
-            farm.save(cfg)
-            await self.send_all(f"❌ Фарм остановлен из-за ошибки: {esc(type(e).__name__)}: "
-                                f"{esc(e)}{esc(where(e))}")
-
-    async def stop_farm(self):
-        self.fstop.set()
-        if self.ftask:
-            try:
-                await self.ftask
-            except Exception:
-                pass
-        self.ftask = None
-        self.fcfg["running"] = False
-        farm.save(self.fcfg)
-
-    async def cancel_item_order(self, it: dict):
-        if not it.get("current"):
-            return
-        try:
-            mine = {o.get("id"): o for o in await self.call("my_orders", 100)}
-            o = mine.get(it["current"])
-            if o and MrktClient.is_active(o):
-                await self.call("cancel_order", o["id"])
-        except (RuntimeError, NoAccount):
-            pass
-        it["current"] = None
 
 
 # ── screens ──────────────────────────────────────────────────────────────────
@@ -530,15 +696,23 @@ async def main_screen(event, state: FSMContext, app: App, note: str = ""):
     fst = app.fcfg["stats"]
     fpts = "" if fst.get("points") is None else f", баллы {fst['points']}/{app.fcfg['target']}"
     fauto = ("▶ работает" if app.farming else "⏹ остановлен") + fpts
+    accs = app.all_accounts()
+    many = ""
+    if len(accs) > 1:
+        many = (f"\n\n👥 Аккаунтов: {len(accs)} — работают одновременно: "
+                f"🎯 фарм на {sum(a.farming for a in accs)}, "
+                f"🤖 перебив на {sum(a.running for a in accs)}")
     text = (f"{note}\n\n" if note else "") + (
         "🏪 <b>Ордера @mrkt</b>\n\n"
         f"👤 Аккаунт: <b>{esc(account_label(sess))}</b>\n"
         f"🤖 Авто-перебив: {auto}, позиций {len(app.cfg['items'])}\n"
-        f"🎯 Фарм баллов: {fauto}")
+        f"🎯 Фарм баллов: {fauto}" + many)
     rows = [[("💰 Баланс", "bal"), ("📋 Мои ордера", "ord")],
             [("➕ Новый ордер", "new"), ("📊 Цены", "px")],
             [("🤖 Авто-перебив", "ab"), ("🎯 Фарм баллов", "fm")],
             [("👤 Аккаунты", "acc"), ("⚙️ Настройки", "set")]]
+    if len(accs) > 1:
+        rows.insert(3, [("👥 Все аккаунты: запуск / стоп", "all")])
     if not sess:
         rows.insert(0, [("👤 Добавить торгующий аккаунт", "acc:login")])
     await show(event, state, text, kb(*rows))
@@ -633,7 +807,7 @@ async def order_form(event, state, app: App, refresh_book=False):
     if refresh_book or "best" not in form:
         book = await app.call("orders", spec["collection"], spec.get("model"),
                               spec.get("backdrop"), spec.get("symbol"))
-        f = foreign_orders(book, spec)
+        f = foreign_orders(book, spec, app.own_order_ids())
         form["best"] = max((int(o["priceMaxNanoTONs"]) for o in f), default=None)
         if form.get("price") is None and form["best"] is not None:
             form["price"] = from_nano(form["best"] + to_nano(app.cfg.get("step") or 0.01))
@@ -661,6 +835,13 @@ async def order_form(event, state, app: App, refresh_book=False):
 
 # auto-outbid screens
 
+def whose(app: App) -> str:
+    """\n👤 <account> — on the screens of the selected account when there are several."""
+    if len(app.accounts) > 1 and app.cur:
+        return f"\n👤 {esc(app.cur.label)}"
+    return ""
+
+
 def ab_item(app: App, iid: str) -> dict | None:
     return next((i for i in app.cfg["items"] if i.get("id") == iid), None)
 
@@ -670,7 +851,8 @@ async def ab_screen(event, state, app: App, note=""):
     cfg = app.cfg
     notify = {"all": "все", "buys": "покупки и ошибки", "off": "только покупки"}[cfg.get("notify", "all")]
     lines = [(note + "\n") if note else "",
-             f"🤖 <b>Авто-перебив</b> — {'▶ работает' if app.running else '⏹ остановлен'}",
+             f"🤖 <b>Авто-перебив</b> — {'▶ работает' if app.running else '⏹ остановлен'}"
+             + whose(app),
              f"Шаг {num(cfg['step'])} TON · проверка каждые {cfg['interval']} с · уведомления: {notify}",
              "", "Держит каждый ордер на шаг выше лучшего чужого — и поднимает, и опускает."]
     rows = []
@@ -692,7 +874,7 @@ async def ab_new_form(event, state, app: App):
     if "best" not in f:
         book = await app.call("orders", spec["collection"], spec.get("model"),
                               spec.get("backdrop"), spec.get("symbol"))
-        f.update(best=max((int(o["priceMaxNanoTONs"]) for o in foreign_orders(book, spec)),
+        f.update(best=max((int(o["priceMaxNanoTONs"]) for o in foreign_orders(book, spec, app.own_order_ids())),
                           default=None), qty=1, max=None, transferable=False, start=None)
         await state.update_data(aform=f)
     text = (f"🤖 <b>Новая позиция</b>\n📌 {esc(autobid.title(spec))}\n\n"
@@ -737,7 +919,8 @@ async def farm_screen(event, state, app: App, note=""):
     await state.set_state(None)
     cfg = app.fcfg
     text = (f"{note}\n\n" if note else "") + (
-        f"🎯 <b>Фарм баллов ивента</b> — {'▶ работает' if app.farming else '⏹ остановлен'}\n\n"
+        f"🎯 <b>Фарм баллов ивента</b> — {'▶ работает' if app.farming else '⏹ остановлен'}"
+        f"{whose(app)}\n\n"
         "Покупает самые дешёвые подарки и сразу продаёт их в чужие ордера. "
         "Каждая покупка = +1 балл, платишь только комиссию и разницу цен.\n\n"
         f"{esc(farm.summary(cfg))}\n\n"
@@ -752,8 +935,10 @@ async def farm_screen(event, state, app: App, note=""):
             [("🔓 Только передаваемые: " + ("да" if cfg.get("transferable_only", True) else "нет"),
               "fm:tr")],
             [("🏪 Выставлять непроданное: " + ("да" if cfg["list_fallback"] else "нет"), "fm:lf")],
-            [("🔔 " + FARM_NOTIFY[cfg.get("notify", "some")], "fm:nt"), ("🔄 Обновить", "fm")],
-            BACK]
+            [("🔔 " + FARM_NOTIFY[cfg.get("notify", "some")], "fm:nt"), ("🔄 Обновить", "fm")]]
+    if len(app.accounts) > 1:
+        rows.append([("📋 Эти настройки — всем аккаунтам", "fm:copy")])
+    rows.append(BACK)
     await show(event, state, text, kb(*rows))
 
 
@@ -765,20 +950,53 @@ async def ask_value(event, state, field: str, prompt: str, back: str):
 
 # accounts
 
+def badges(acc: Account) -> str:
+    return ("  🎯" if acc.farming else "") + ("  🤖" if acc.running else "")
+
+
 async def acc_screen(event, state, app: App, note=""):
     await state.set_state(None)
     cur = current_session()
     files = session_files()
+    app.sync_accounts()
     lines = [(note + "\n") if note else "", "👤 <b>Аккаунты</b>",
-             "С активного аккаунта ставятся ордера; баланс TON нужен на его @mrkt.", ""]
+             "Все аккаунты работают одновременно: у каждого свой фарм и авто-перебив "
+             "(🎯 — фарм идёт, 🤖 — перебив идёт). Баланс TON нужен на @mrkt каждого.",
+             "✅ — выбранный: с ним работают кнопки меню (баланс, ордера, перебив, фарм). "
+             "Нажми на аккаунт, чтобы выбрать его.", ""]
     rows = []
     for n, f in enumerate(files):
         mark = "✅ " if cur and f.resolve() == cur.resolve() else ""
-        rows.append([(f"{mark}{account_label(f)}"[:60], f"acc:s:{n}")])
+        rows.append([(f"{mark}{account_label(f)}{badges(app.account(f))}"[:60], f"acc:s:{n}")])
     if not files:
         lines.append("Аккаунтов пока нет.")
+    if len(files) > 1:
+        rows.append([("👥 Запуск / стоп на всех", "all")])
     rows += [[("📱 Войти по номеру (можно несколько)", "acc:login")],
              [("📎 Загрузить .session / .zip", "acc:file")], BACK]
+    await show(event, state, "\n".join(lines).strip(), kb(*rows))
+
+
+async def all_screen(event, state, app: App, note=""):
+    await state.set_state(None)
+    accs = app.all_accounts()
+    cur = current_session()
+    lines = [(note + "\n") if note else "", "👥 <b>Все аккаунты</b>", ""]
+    for a in accs:
+        st = a.fcfg["stats"]
+        pts = "" if st.get("points") is None else f", баллы {st['points']}/{a.fcfg['target']}"
+        mark = "✅ " if cur and a.path.resolve() == cur.resolve() else ""
+        lines.append(f"{mark}<b>{esc(a.short)}</b>\n"
+                     f"   🎯 фарм: {'▶' if a.farming else '⏹'}{pts}, сделок {st.get('deals') or 0}\n"
+                     f"   🤖 перебив: {'▶' if a.running else '⏹'}, позиций {len(a.cfg['items'])}")
+    if not accs:
+        lines.append("Аккаунтов пока нет.")
+    lines += ["", "Фарм каждого аккаунта идёт со своими настройками и своей статистикой; "
+                  "перебив — со своими позициями. Свои ордера с разных аккаунтов друг друга "
+                  "не перебивают."]
+    rows = [[("🎯 ▶ Фарм на всех", "all:fm:on"), ("🎯 ⏹ Стоп", "all:fm:off")],
+            [("🤖 ▶ Перебив на всех", "all:ab:on"), ("🤖 ⏹ Стоп", "all:ab:off")],
+            [("🔄 Обновить", "all"), ("👤 Аккаунты", "acc")], BACK]
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
 
 
@@ -824,9 +1042,10 @@ async def add_logged_in(app: App, path: Path, me):
     save_account(path, me)
     b = app.bulk
     line = f"✅ Вошёл: <b>{esc(account_label(path))}</b>"
+    app.account(path)
     if not current_session() or not b or b["total"] == 1:
         await switch_account(app, path)
-        line += ". Аккаунт сделан активным."
+        line += ". Аккаунт выбран."
     if b:
         b["results"].append(line)
 
@@ -897,12 +1116,10 @@ async def abort_login(app: App):
 
 
 async def switch_account(app: App, path: Path):
-    if app.running:
-        await app.stop_autobid(cancel_orders=False)
-        await app.send_all("⏹ Авто-перебив остановлен: сменился аккаунт.")
+    """Select the account for the menu buttons. The others keep running."""
     config.save_env({"MRKT_SESSION": path.relative_to(config.ROOT).as_posix()
                      if path.is_relative_to(config.ROOT) else str(path)})
-    app.reset_client()
+    app.account(path)
 
 
 async def drop_login(app: App, remove_file=True):
@@ -1329,6 +1546,70 @@ def admin_router() -> Router:
                         "<code>Lol Pop, Desk Calendar</code>) или <code>все</code> — "
                         "тогда берутся самые дешёвые подарки по всему рынку.", "fm")
 
+    @r.callback_query(F.data == "fm:copy")
+    async def fm_copy(cb: CallbackQuery, state: FSMContext, app: App):
+        src = app.need().fcfg
+        n = 0
+        for a in app.all_accounts():
+            if a.fcfg is not src:
+                a.fcfg.update({k: (list(src[k]) if isinstance(src[k], list) else src[k])
+                               for k in farm.SETTINGS if k in src})
+                farm.save(a.fcfg)
+                n += 1
+        await cb.answer(f"✅ Настройки скопированы на {n} акк.", show_alert=True)
+        await farm_screen(cb, state, app, "📋 Настройки фарма применены ко всем аккаунтам. "
+                                          "Работающие подхватят их на следующей сделке.")
+
+    # all accounts at once
+    @r.callback_query(F.data == "all")
+    async def all_accounts(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await all_screen(cb, state, app)
+
+    @r.callback_query(F.data == "all:fm:on")
+    async def all_farm_ask(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        accs = [a for a in app.all_accounts() if not a.farming]
+        if not accs:
+            return await all_screen(cb, state, app, "🎯 Фарм уже идёт на всех аккаунтах.")
+        await show(cb, state,
+                   f"🎯 <b>Запустить фарм на {len(accs)} акк.?</b>\n\n"
+                   + "\n".join(f"• {esc(a.short)}" for a in accs) + "\n\n"
+                   "Каждый аккаунт фармит со своими настройками (🎯 Фарм баллов у выбранного "
+                   "аккаунта → «📋 Эти настройки — всем аккаунтам») и своим балансом @mrkt.\n\n"
+                   "⚠️ Правила ивента: @mrkt может снять баллы за использование стороннего софта "
+                   "и мультиаккаунты. Запуская, ты принимаешь этот риск.",
+                   kb([("✅ Запустить на всех", "all:fm:go")], [("« Назад", "all")]))
+
+    @r.callback_query(F.data.in_({"all:fm:go", "all:ab:on"}))
+    async def all_start(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳ Подключаю аккаунты…")
+        is_farm = cb.data == "all:fm:go"
+        accs = app.all_accounts()
+
+        async def one(a: Account):
+            try:
+                return await (a.start_farm() if is_farm else a.start_autobid())
+            except Exception as e:
+                return f"{type(e).__name__}: {e}"
+        errs = await asyncio.gather(*(one(a) for a in accs))
+        ok = sum(1 for e in errs if not e)
+        lines = [f"{'🎯 Фарм' if is_farm else '🤖 Авто-перебив'} запущен на {ok} из {len(accs)}."]
+        lines += [f"❌ {esc(a.short)}: {esc(e)}" for a, e in zip(accs, errs) if e]
+        await all_screen(cb, state, app, "\n".join(lines))
+
+    @r.callback_query(F.data.in_({"all:fm:off", "all:ab:off"}))
+    async def all_stop(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳ Останавливаю…")
+        is_farm = cb.data == "all:fm:off"
+        accs = [a for a in app.all_accounts() if (a.farming if is_farm else a.running)]
+        await asyncio.gather(*((a.stop_farm() if is_farm else a.stop_autobid(cancel_orders=False))
+                               for a in accs), return_exceptions=True)
+        note = (f"⏹ Фарм остановлен на {len(accs)} акк." if is_farm else
+                f"⏹ Авто-перебив остановлен на {len(accs)} акк. Выставленные ордера остались; "
+                "снять их можно в «🤖 Авто-перебив» каждого аккаунта.")
+        await all_screen(cb, state, app, note)
+
     @r.callback_query(F.data.startswith("ab:i:"))
     async def ab_item_cb(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
@@ -1510,10 +1791,13 @@ def admin_router() -> Router:
         f = files[n]
         cur = current_session()
         active = bool(cur and cur.resolve() == f.resolve())
-        rows = [] if active else [[("✅ Сделать активным", f"acc:use:{n}")]]
+        a = app.account(f)
+        rows = [] if active else [[("✅ Выбрать (кнопки меню — для него)", f"acc:use:{n}")]]
         rows += [[("🗑 Удалить", f"acc:del:{n}"), ("« Назад", "acc")]]
-        await show(cb, state, f"👤 <b>{esc(account_label(f))}</b>\nФайл: <code>{esc(f.name)}</code>"
-                              + ("\n\nЭто активный аккаунт." if active else ""), kb(*rows))
+        await show(cb, state, f"👤 <b>{esc(account_label(f))}</b>\nФайл: <code>{esc(f.name)}</code>\n\n"
+                              f"🎯 Фарм: {'▶ работает' if a.farming else '⏹ остановлен'}\n"
+                              f"🤖 Авто-перебив: {'▶ работает' if a.running else '⏹ остановлен'}"
+                              + ("\n\nЭто выбранный аккаунт." if active else ""), kb(*rows))
 
     @r.callback_query(F.data.startswith(("acc:use:", "acc:del:", "acc:dely:")))
     async def account_act(cb: CallbackQuery, state: FSMContext, app: App):
@@ -1531,19 +1815,19 @@ def admin_router() -> Router:
                 return await acc_screen(cb, state, app, "❌ Эта сессия больше не авторизована — удали её и войди заново.")
             save_account(f, me)
             await switch_account(app, f)
-            return await acc_screen(cb, state, app, f"✅ Активный аккаунт: <b>{esc(account_label(f))}</b>")
+            return await acc_screen(cb, state, app, f"✅ Выбран: <b>{esc(account_label(f))}</b>. "
+                                                     "Остальные аккаунты продолжают работать.")
         if act == "del":
             await cb.answer()
             return await show(cb, state, f"🗑 Удалить сессию <b>{esc(account_label(f))}</b> из программы?\n"
+                                         "Его фарм и авто-перебив будут остановлены (ордера останутся). "
                                          "Сам аккаунт Telegram не пострадает.",
                               kb([("🗑 Удалить", f"acc:dely:{n}"), ("« Назад", "acc")]))
-        await cb.answer()
+        await cb.answer("⏳")
+        await app.forget(f)
         cur = current_session()
         if cur and cur.resolve() == f.resolve():
-            if app.running:
-                await app.stop_autobid(cancel_orders=False)
             config.save_env({"MRKT_SESSION": None})
-            app.reset_client()
         remove_session(f)
         await acc_screen(cb, state, app, "🗑 Сессия удалена.")
 
@@ -1756,9 +2040,11 @@ def admin_router() -> Router:
         async with app.add_lock:
             await state.set_state(St.upload)
             added, lines = await add_files(msg)
+            for p in added:
+                app.account(p)
             if added and not current_session():
                 await switch_account(app, added[0])
-                lines.append(f"✅ Активный аккаунт: <b>{esc(account_label(added[0]))}</b>")
+                lines.append(f"✅ Выбран: <b>{esc(account_label(added[0]))}</b>")
             results = (await state.get_data()).get("uploaded", []) + lines
             await state.update_data(uploaded=results)
             await show(msg, state, upload_text(results), kb([("✅ Готово", "acc")]))
@@ -1863,27 +2149,30 @@ async def _main():
         print(f"\n🔑 Открой бота в Telegram и отправь ему этот PIN, чтобы стать владельцем: {app.pin}\n")
     else:
         print("Управление — в Telegram. Это окно не закрывай: пока оно открыто, бот работает.")
-    if app.cfg.get("running"):
-        err = await app.start_autobid(resumed=True)
-        if err:
-            app.cfg["running"] = False
-            autobid.save(app.cfg)
-    if app.fcfg.get("running"):
-        err = await app.start_farm(resumed=True)
-        if err:
-            app.fcfg["running"] = False
-            farm.save(app.fcfg)
+    accs = app.all_accounts()
+    if len(accs) > 1:
+        print(f"Аккаунтов: {len(accs)} — каждый работает сам по себе.")
+
+    async def resume(a: Account):
+        if a.cfg.get("running") and await a.start_autobid(resumed=True):
+            a.cfg["running"] = False
+            autobid.save(a.cfg)
+        if a.fcfg.get("running") and await a.start_farm(resumed=True):
+            a.fcfg["running"] = False
+            farm.save(a.fcfg)
+    await asyncio.gather(*(resume(a) for a in accs), return_exceptions=True)
     try:
         await dp.start_polling(bot, handle_signals=False)
     finally:
-        if app.running:
-            app.stop_event.set()
-            app.cfg["running"] = True  # resume on next start
-            autobid.save(app.cfg)
-        if app.farming:
-            app.fstop.set()
-            app.fcfg["running"] = True
-            farm.save(app.fcfg)
+        for a in app.accounts.values():
+            if a.running:
+                a.stop_event.set()
+                a.cfg["running"] = True  # resume on next start
+                autobid.save(a.cfg)
+            if a.farming:
+                a.fstop.set()
+                a.fcfg["running"] = True
+                farm.save(a.fcfg)
         await bot.session.close()
 
 

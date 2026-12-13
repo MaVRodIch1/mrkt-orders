@@ -13,3 +13,5 @@ orders.json
 sessions/
 autobid.json
 farm.json
+accounts/
+*.json.bak
