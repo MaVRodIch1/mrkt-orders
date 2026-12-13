@@ -996,6 +996,7 @@ async def all_screen(event, state, app: App, note=""):
                   "не перебивают."]
     rows = [[("🎯 ▶ Фарм на всех", "all:fm:on"), ("🎯 ⏹ Стоп", "all:fm:off")],
             [("🤖 ▶ Перебив на всех", "all:ab:on"), ("🤖 ⏹ Стоп", "all:ab:off")],
+            [("🎯 Цель — всем", "all:set:target"), ("💸 Бюджет — всем", "all:set:budget")],
             [("🔄 Обновить", "all"), ("👤 Аккаунты", "acc")], BACK]
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
 
@@ -1598,6 +1599,19 @@ def admin_router() -> Router:
         lines += [f"❌ {esc(a.short)}: {esc(e)}" for a, e in zip(accs, errs) if e]
         await all_screen(cb, state, app, "\n".join(lines))
 
+    @r.callback_query(F.data.startswith("all:set:"))
+    async def all_set(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        key = cb.data[8:]
+        accs = app.all_accounts()
+        now = ", ".join(sorted({num(a.fcfg[key]) for a in accs})) or "—"
+        prompt = {"target": "🎯 Сколько баллов ивента набрать <b>каждому</b> аккаунту "
+                            f"(сейчас: {now}). Например <code>400</code>.\n\n"
+                            "Это общее число баллов в таблице ивента, не прибавка.",
+                  "budget": "💸 Сколько TON максимум может потерять <b>каждый</b> аккаунт за запуск "
+                            f"фарма — комиссии и разница цен (сейчас: {now}). Например <code>60</code>."}[key]
+        await ask_value(cb, state, f"all.{key}", prompt, "all")
+
     @r.callback_query(F.data.in_({"all:fm:off", "all:ab:off"}))
     async def all_stop(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer("⏳ Останавливаю…")
@@ -1762,6 +1776,22 @@ def admin_router() -> Router:
                 it[key] = (val or None) if key == "start" else val
                 autobid.save(app.cfg)
             return await ab_item_screen(msg, state, app, iid, "✅ Сохранено.")
+        if field.startswith("all."):
+            accs = app.all_accounts()
+            if key == "target":
+                val = max(1, int(val))
+            for a in accs:
+                a.fcfg[key] = val
+                farm.save(a.fcfg)
+            what = f"🎯 Цель {val} баллов" if key == "target" else f"💸 Бюджет на потери {num(val)} TON"
+            stopped = [a for a in accs if not a.farming]
+            note = f"✅ {what} — у всех аккаунтов ({len(accs)})."
+            if accs and len(stopped) < len(accs):
+                note += " Работающие фармы подхватят это на следующей сделке."
+            if stopped:
+                note += (f"\nНа {len(stopped)} акк. фарм остановлен — запусти «🎯 ▶ Фарм на всех», "
+                         "если хочешь добрать баллы.")
+            return await all_screen(msg, state, app, note)
         if field.startswith("fm."):
             if key in ("target", "interval"):
                 val = max(farm.MIN_INTERVAL if key == "interval" else 1, int(val))
