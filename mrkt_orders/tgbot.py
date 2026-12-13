@@ -15,6 +15,7 @@ import re
 import secrets
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -82,6 +83,16 @@ def ton(nano) -> str:
 
 def num(x) -> str:
     return f"{float(x):g}"
+
+
+def where(e: BaseException) -> str:
+    """file:line of the program's own code that raised, for error messages."""
+    frames = traceback.extract_tb(e.__traceback__)
+    own = [f for f in frames if "mrkt_orders" in f.filename] or frames
+    if not own:
+        return ""
+    f = own[-1]
+    return f" [{Path(f.filename).name}:{f.lineno} {f.name}]"
 
 
 def kb(*rows) -> InlineKeyboardMarkup:
@@ -356,7 +367,14 @@ class App:
         cfg = self.fcfg
         try:
             cl = await self.client()
-            fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify)
+            try:
+                fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify)
+            except farm.Done as e:
+                cfg["running"] = False
+                farm.save(cfg)
+                await self.send_all(esc(e), kb([("🎯 Фарм баллов", "fm")]))
+                return
+            fails = 0
             while not self.fstop.is_set():
                 try:
                     await asyncio.to_thread(fm.tick)
@@ -368,6 +386,16 @@ class App:
                     return
                 except RuntimeError as e:
                     self.farm_notify(f"❌ Фарм: {e}", "error")
+                except Exception as e:
+                    # Unexpected answer shape etc.: report where, retry, give up after 5 in a row.
+                    log.exception("farm tick")
+                    fails += 1
+                    if fails >= 5:
+                        raise
+                    self.farm_notify(f"⚠️ Фарм: {type(e).__name__}: {e}{where(e)} — пробую дальше",
+                                     "error")
+                else:
+                    fails = 0
                 farm.save(cfg)
                 try:
                     await asyncio.wait_for(self.fstop.wait(), timeout=fm.pause())
@@ -377,7 +405,8 @@ class App:
             log.exception("farm loop")
             cfg["running"] = False
             farm.save(cfg)
-            await self.send_all(f"❌ Фарм остановлен из-за ошибки: {esc(e)}")
+            await self.send_all(f"❌ Фарм остановлен из-за ошибки: {esc(type(e).__name__)}: "
+                                f"{esc(e)}{esc(where(e))}")
 
     async def stop_farm(self):
         self.fstop.set()

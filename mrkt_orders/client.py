@@ -202,6 +202,9 @@ class MrktClient:
                 "ordering": "Price", "lowToHigh": False, "query": None,
                 "cursor": cursor, "count": 20,
             }) or {}
+            if isinstance(page, list):      # bare list instead of {orders, cursor}
+                out.extend(page)
+                break
             batch = page.get("orders") or []
             out.extend(batch)
             cursor = page.get("cursor")
@@ -220,6 +223,9 @@ class MrktClient:
                 **GIFT_FILTERS, "ordering": "None", "lowToHigh": False,
                 "cursor": cursor, "count": 20,
             }) or {}
+            if isinstance(page, list):
+                out.extend(page)
+                break
             orders = page.get("orders") or []
             out.extend(orders)
             cursor = page.get("cursor")
@@ -261,6 +267,9 @@ class MrktClient:
                 **GIFT_FILTERS, "isListed": bool(listed), "ordering": "None",
                 "lowToHigh": False, "query": None, "count": 20, "cursor": cursor,
             }) or {}
+            if isinstance(page, list):
+                out.extend(page)
+                break
             gifts = page.get("gifts") or []
             out.extend(gifts)
             cursor = page.get("cursor")

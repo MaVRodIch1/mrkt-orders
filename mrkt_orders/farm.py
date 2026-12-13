@@ -89,6 +89,26 @@ def reset_stats(cfg: dict):
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
+def as_dict(x) -> dict:
+    """API answers are not always the shape the web app suggests: never .get() a list."""
+    if isinstance(x, dict):
+        return x
+    if isinstance(x, list) and len(x) == 1 and isinstance(x[0], dict):
+        return x[0]
+    return {}
+
+
+def as_list(x, key: str) -> tuple[list, str | None]:
+    """A page of items: {key: [...], cursor} or a bare list. -> (dict items, cursor)."""
+    if isinstance(x, dict):
+        items, cursor = x.get(key) or [], x.get("cursor")
+    elif isinstance(x, list):
+        items, cursor = x, None
+    else:
+        items, cursor = [], None
+    return [i for i in items if isinstance(i, dict)], cursor
+
+
 def gift_title(g: dict) -> str:
     name = g.get("title") or g.get("collectionTitle") or g.get("collectionName") or "?"
     num = g.get("number")
@@ -201,9 +221,9 @@ class Farm:
         self.min_sale = None
         self._books: dict = {}
         try:
-            me = cl.me() or {}
+            me = as_dict(cl.me())
             fee = norm_fee(me.get("salesFee"))
-            conf = cl.configs() or {}
+            conf = as_dict(cl.configs())
             self.fee = fee or norm_fee(conf.get("salesFee")) or 0.02
             if conf.get("minSalePrice"):
                 self.min_sale = int(conf["minSalePrice"])
@@ -219,7 +239,7 @@ class Farm:
         if not wanted:
             return []
         try:
-            known = self.cl.collections() or []
+            known, _ = as_list(self.cl.collections(), "collections")
         except RuntimeError:
             return list(wanted)
         key = lambda v: "".join(str(v or "").lower().split())  # noqa: E731
@@ -242,16 +262,16 @@ class Farm:
     def refresh_points(self):
         st = self.cfg["stats"]
         try:
-            lb = self.cl.leaderboard(self.cfg.get("leaderboard") or LEADERBOARD) or {}
+            lb = as_dict(self.cl.leaderboard(self.cfg.get("leaderboard") or LEADERBOARD))
         except RuntimeError as e:
             self.notify(f"⚠️ Не удалось прочитать баллы ивента: {e}", "error")
             return
-        me = lb.get("me") or {}
+        me = as_dict(lb.get("me"))
         if isinstance(me.get("points"), (int, float)):
             st["points"] = int(me["points"])
             if st.get("start_points") is None:
                 st["start_points"] = st["points"]
-        finish = (lb.get("timeRange") or {}).get("finishAt") or lb.get("finishAt")
+        finish = as_dict(lb.get("timeRange")).get("finishAt") or lb.get("finishAt")
         if finish:
             st["finish"] = finish
 
@@ -271,7 +291,7 @@ class Farm:
         hit = self._books.get(collection)
         if hit and time.time() - hit[0] < 30:
             return hit[1]
-        data = self.cl.orders(collection, pages=2)
+        data = [o for o in self.cl.orders(collection, pages=2) or [] if isinstance(o, dict)]
         self._books[collection] = (time.time(), data)
         return data
 
@@ -285,10 +305,9 @@ class Farm:
         traded = set(cfg["traded"]) | set(cfg["held"])
         gifts, cursor = [], ""
         for _ in range(SCAN_PAGES):
-            page = self.cl.saling(self.collections, count=20, cursor=cursor)
-            batch = page.get("gifts") or []
+            batch, cursor = as_list(self.cl.saling(self.collections, count=20, cursor=cursor),
+                                    "gifts")
             gifts.extend(batch)
-            cursor = page.get("cursor")
             if not cursor or len(batch) < 20 or \
                     int(batch[-1].get("salePrice") or 0) > max_price:
                 break
@@ -327,7 +346,7 @@ class Farm:
         for gid, h in list(cfg["held"].items()):
             if h.get("listed"):
                 try:
-                    g = self.cl.gift(gid) or {}
+                    g = as_dict(self.cl.gift(gid))
                 except RuntimeError:
                     continue
                 if g and g.get("isMine") is False:
@@ -376,7 +395,7 @@ class Farm:
             return "жду продажи непроданных подарков"
 
         try:
-            bal = int((self.cl.balance() or {}).get("hard") or 0)
+            bal = int(as_dict(self.cl.balance()).get("hard") or 0)
         except RuntimeError:
             bal = None
         deals = self.candidates()
@@ -405,7 +424,7 @@ class Farm:
             save(cfg)
             # A timeout does not say whether the purchase went through: ask.
             try:
-                bought = (self.cl.gift(gid) or {}).get("isMine") is True
+                bought = as_dict(self.cl.gift(gid)).get("isMine") is True
             except RuntimeError:
                 bought = False
             if not bought:
