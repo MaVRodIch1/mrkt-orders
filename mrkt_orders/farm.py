@@ -51,6 +51,8 @@ DEFAULTS = {
     "notify": "some",       # all | some (every 10th deal) | off
 }
 LIST_AFTER = 10
+SALE_COOLDOWN = 65      # @mrkt: CANNOT_LIST_GIFTS = "wait a minute" after buying
+COOLDOWN_MAX = 900      # still refused after 15 min -> count as a failed try
 IDLE_FIRST = 300        # no deals for 5 min -> say why
 IDLE_REPEAT = 900       # ...and again every 15 min while it lasts
 REPORT_EVERY = 3600     # progress report every hour
@@ -339,7 +341,12 @@ class Farm:
             self.cl.fill_order(order["id"], [gid])
         except RuntimeError as e:
             h["last_error"] = str(e)[:200]
-            self._books.pop(order.get("collectionName"), None)
+            if "CANNOT_LIST_GIFTS" in str(e):
+                # Just bought: @mrkt lets it be sold only after about a minute.
+                h["ready_at"] = time.time() + SALE_COOLDOWN
+                h.setdefault("cooldown_since", time.time())
+            else:
+                self._books.pop(order.get("collectionName"), None)
             return False
         got = self.proceeds(order)
         self.cfg["stats"]["received"] += got
@@ -361,16 +368,24 @@ class Farm:
                     self.notify(f"💰 Продан выставленный {h.get('title', gid)} "
                                 f"за {from_nano(h['listed']):g} TON", "buy")
                 continue
+            if time.time() < float(h.get("ready_at") or 0):
+                continue                     # sale cooldown after buying
             g = h.get("gift") or {}
+            self._books.pop(g.get("collectionName"), None)   # fresh prices after the wait
             try:
                 o = best_order(self.book(g.get("collectionName")), g)
             except RuntimeError:
                 o = None
-            if o and int(h["cost"]) - self.proceeds(o) <= to_nano(cfg["max_loss"]) and \
-                    self.sell(gid, h, o):
-                self.notify(f"💰 {h.get('title', gid)} продан в ордер за "
-                            f"{from_nano(o['priceMaxNanoTONs']):g} TON", "move")
-                continue
+            if o and int(h["cost"]) - self.proceeds(o) <= to_nano(cfg["max_loss"]):
+                if self.sell(gid, h, o):
+                    lost = int(h["cost"]) - self.proceeds(o)
+                    self.notify(f"💰 {h.get('title', gid)} продан в ордер за "
+                                f"{from_nano(o['priceMaxNanoTONs']):g} TON "
+                                f"({'−' if lost >= 0 else '+'}{from_nano(abs(lost)):.3f})", "move")
+                    continue
+                if time.time() < float(h.get("ready_at") or 0) and \
+                        time.time() - float(h.get("cooldown_since") or 0) < COOLDOWN_MAX:
+                    continue                 # still cooling down, not a failed try
             h["tries"] = int(h.get("tries") or 0) + 1
             if cfg["list_fallback"] and h["tries"] >= LIST_AFTER:
                 price = max(int(h["cost"]), self.min_sale or 0)
@@ -514,7 +529,13 @@ class Farm:
                                             "symbolName", "nextTransferDate")}}
         cfg["held"][gid] = h
         save(cfg)
-        if self.sell(gid, h, o):
+        sold = self.sell(gid, h, o)
+        if not sold and h.get("ready_at"):
+            # The usual case on @mrkt: sale opens a minute after buying.
+            self.notify(f"🛒 {title}: купил за {from_nano(price):g} TON (+1 балл). @mrkt даёт "
+                        f"продать через минуту — тогда продам в лучший ордер "
+                        f"(сейчас {from_nano(o['priceMaxNanoTONs']):g}).", "buy")
+        elif sold:
             self.notify(f"🛒 {title}: купил {from_nano(price):g} → продал в ордер "
                         f"{from_nano(o['priceMaxNanoTONs']):g} TON "
                         f"({'−' if cost >= 0 else '+'}{from_nano(abs(cost)):.3f}). Баллы ≈ {st['points'] if st.get('points') is not None else '?'}",
