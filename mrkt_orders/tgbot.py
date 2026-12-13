@@ -28,7 +28,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandStart, Filter, StateFilter
+from aiogram.filters import Command, CommandStart, Filter, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -753,7 +753,7 @@ async def main_screen(event, state: FSMContext, app: App, note: str = ""):
             [("🤖 Авто-перебив", "ab"), ("🎯 Фарм баллов", "fm")],
             [("👤 Аккаунты", "acc"), ("⚙️ Настройки", "set")]]
     if len(accs) > 1:
-        rows.insert(0, mass_row(accs, "fm", "mm"))
+        rows[0:0] = mass_rows(accs, "fm", "mm")
         rows[-1] = [("👥 Все аккаунты", "all"), ("👤 Аккаунты", "acc")]
         rows.append([("⚙️ Настройки", "set")])
     if not sess:
@@ -1016,7 +1016,7 @@ async def acc_screen(event, state, app: App, note=""):
     if not files:
         lines.append("Аккаунтов пока нет.")
     if len(files) > 1:
-        rows.append(mass_row([app.account(f) for f in files], "fm", "all"))
+        rows += mass_rows([app.account(f) for f in files], "fm", "all")
         rows.append([("👥 Все аккаунты: статус, цель, бюджет", "all")])
     rows += [[("📱 Войти по номеру (можно несколько)", "acc:login")],
              [("📎 Загрузить .session / .zip", "acc:file")], BACK]
@@ -1031,17 +1031,18 @@ def held_note(a: Account) -> str:
     return f", непроданных {len(a.fcfg['held'])}{pause}"
 
 
-def mass_row(accs: list, kind: str, where: str) -> list:
+def mass_rows(accs: list, kind: str, where: str) -> list:
     """One tap: start or stop the farm ("fm") or auto-outbid ("ab") on every account.
+    While it runs anywhere, the first row is always the stop-all button.
     where: "mm" — main menu, "all" — the all-accounts screen (where to come back)."""
     on = sum(1 for a in accs if (a.farming if kind == "fm" else a.running))
     icon, name = ("🎯", "фарм") if kind == "fm" else ("🤖", "перебив")
     if not on:
-        return [(f"{icon} ▶ Запустить {name} на всех ({len(accs)})", f"{where}:{kind}:go")]
-    if on == len(accs):
-        return [(f"{icon} ⏹ Остановить {name} на всех ({on})", f"{where}:{kind}:off")]
-    return [(f"{icon} ▶ Запустить на остальных ({len(accs) - on})", f"{where}:{kind}:go"),
-            (f"⏹ Стоп всем ({on})", f"{where}:{kind}:off")]
+        return [[(f"{icon} ▶ Запустить {name} на всех ({len(accs)})", f"{where}:{kind}:go")]]
+    rows = [[(f"{icon} ⏹ Остановить {name} на всех ({on})", f"{where}:{kind}:off")]]
+    if on < len(accs):
+        rows.append([(f"{icon} ▶ Запустить на остальных ({len(accs) - on})", f"{where}:{kind}:go")])
+    return rows
 
 
 async def mass_start(app: App, kind: str) -> str:
@@ -1101,9 +1102,9 @@ async def all_screen(event, state, app: App, note=""):
     lines += ["", "Фарм каждого аккаунта идёт со своими настройками и своей статистикой; "
                   "перебив — со своими позициями. Свои ордера с разных аккаунтов друг друга "
                   "не перебивают."]
-    rows = [mass_row(accs, "fm", "all"),
+    rows = [*mass_rows(accs, "fm", "all"),
             [("🎯 Цель — всем", "all:set:target"), ("💸 Бюджет — всем", "all:set:budget")],
-            mass_row(accs, "ab", "all"),
+            *mass_rows(accs, "ab", "all"),
             [("🔄 Обновить", "all"), ("👤 Аккаунты", "acc")], BACK]
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
 
@@ -1284,6 +1285,20 @@ def admin_router() -> Router:
         await abort_login(app)
         await state.clear()
         await main_screen(msg, state, app)
+
+    @r.message(Command("stop"))
+    async def stop_all_farms(msg: Message, state: FSMContext, app: App):
+        """/stop in the chat's Menu: stop the farm on every account, one tap."""
+        await state.set_state(None)
+        if not any(a.farming for a in app.all_accounts()):
+            return await main_screen(msg, state, app, "🎯 Фарм и так не идёт ни на одном аккаунте.")
+        wait = await msg.answer("⏳ Останавливаю фарм на всех аккаунтах после текущей сделки…")
+        note = await mass_stop(app, "fm")
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        await main_screen(msg, state, app, note)
 
     @r.callback_query(F.data == "m")
     async def menu(cb: CallbackQuery, state: FSMContext, app: App):
@@ -2249,7 +2264,8 @@ async def _main():
     dp.include_router(guest_router())
     dp.include_router(admin_router())
     dp.errors.register(on_error)
-    await bot.set_my_commands([BotCommand(command="start", description="Главное меню")])
+    await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
+                               BotCommand(command="stop", description="⏹ Остановить фарм на всех аккаунтах")])
 
     print(f"\n✅ Бот @{me.username} запущен: https://t.me/{me.username}")
     if not app.admins():
