@@ -965,7 +965,8 @@ async def farm_screen(event, state, app: App, note=""):
         "Покупает самые дешёвые подарки и сразу продаёт их в чужие ордера. "
         "Каждая покупка = +1 балл, платишь только комиссию и разницу цен.\n\n"
         f"{esc(farm.summary(cfg))}\n\n"
-        f"{esc(farm.settings_text(cfg))}\n"
+        + (f"📦 <b>Непроданные:</b>\n{esc(farm.held_text(cfg))}\n\n" if cfg["held"] else "")
+        + f"{esc(farm.settings_text(cfg))}\n"
         f"🔔 Уведомления: {FARM_NOTIFY[cfg.get('notify', 'some')]}")
     run = [("⏹ Остановить", "fm:stop")] if app.farming else [("▶ Запустить", "fm:run")]
     rows = [run,
@@ -973,6 +974,7 @@ async def farm_screen(event, state, app: App, note=""):
             [("🏷 Макс. цена", "fm:s:max_price"), ("📉 Потеря/сделка", "fm:s:max_loss")],
             [("🗂 Коллекции", "fm:cols"), ("⏱ Пауза", "fm:s:interval")],
             [(f"⌛ Держать перед продажей: {num(cfg['hold_min'])} мин", "fm:s:hold_min")],
+            [(f"📦 Непроданных максимум: {cfg['max_held']}", "fm:s:max_held")],
             [("🔓 Только передаваемые: " + ("да" if cfg.get("transferable_only", True) else "нет"),
               "fm:tr")],
             [("🏪 Выставлять непроданное: " + ("да" if cfg["list_fallback"] else "нет"), "fm:lf")],
@@ -1018,6 +1020,14 @@ async def acc_screen(event, state, app: App, note=""):
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
 
 
+def held_note(a: Account) -> str:
+    unsold = sum(1 for h in a.fcfg["held"].values() if not h.get("listed"))
+    if not a.fcfg["held"]:
+        return ""
+    pause = " ⏸ ждёт продажи" if a.farming and unsold >= int(a.fcfg["max_held"]) else ""
+    return f", непроданных {len(a.fcfg['held'])}{pause}"
+
+
 async def all_screen(event, state, app: App, note=""):
     await state.set_state(None)
     accs = app.all_accounts()
@@ -1028,7 +1038,8 @@ async def all_screen(event, state, app: App, note=""):
         pts = "" if st.get("points") is None else f", баллы {st['points']}/{a.fcfg['target']}"
         mark = "✅ " if cur and a.path.resolve() == cur.resolve() else ""
         lines.append(f"{mark}<b>{esc(a.short)}</b>\n"
-                     f"   🎯 фарм: {'▶' if a.farming else '⏹'}{pts}, сделок {st.get('deals') or 0}\n"
+                     f"   🎯 фарм: {'▶' if a.farming else '⏹'}{pts}, сделок {st.get('deals') or 0}"
+                     f"{held_note(a)}\n"
                      f"   🤖 перебив: {'▶' if a.running else '⏹'}, позиций {len(a.cfg['items'])}")
     if not accs:
         lines.append("Аккаунтов пока нет.")
@@ -1576,6 +1587,10 @@ def admin_router() -> Router:
                   "max_loss": "📉 Максимальная потеря на одной сделке в TON, "
                               "например <code>0.15</code>:",
                   "interval": "⏱ Пауза между сделками в секундах (минимум 20, к ней добавляются случайные 0–30 %):",
+                  "max_held": "📦 Сколько непроданных подарков можно держать на руках: дойдя до "
+                              "этого числа, фарм не покупает новые, пока старые не продадутся. "
+                              "Больше — меньше простоев, но больше TON заморожено в подарках "
+                              "(≈7.2 TON на каждый). Например <code>15</code>:",
                   "hold_min": "⌛ Сколько минут держать купленный подарок перед продажей в ордер "
                               "(<code>0</code> — сразу, как @mrkt разрешит, обычно через минуту):"}[f]
         await ask_value(cb, state, f"fm.{f}", prompt, "fm")
@@ -1834,7 +1849,7 @@ def admin_router() -> Router:
                          "если хочешь добрать баллы.")
             return await all_screen(msg, state, app, note)
         if field.startswith("fm."):
-            if key in ("target", "interval"):
+            if key in ("target", "interval", "max_held"):
                 val = max(farm.MIN_INTERVAL if key == "interval" else 1, int(val))
             app.fcfg[key] = val
             farm.save(app.fcfg)

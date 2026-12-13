@@ -220,6 +220,30 @@ def summary(cfg: dict) -> str:
             + (f"\nВ руках непроданных подарков: {held}" if held else ""))
 
 
+def held_text(cfg: dict, limit: int = 10) -> str:
+    """The gifts bought and not sold yet, with why each one is still here."""
+    now = time.time()
+    lines = []
+    for h in list(cfg["held"].values()):
+        title = h.get("title") or "?"
+        cost = from_nano(int(h.get("cost") or 0))
+        if h.get("listed"):
+            why = f"выставлен за {from_nano(int(h['listed'])):g} TON, жду покупателя"
+        elif float(h.get("ready_at") or 0) > now:
+            why = f"@mrkt разрешит продать через {int(float(h['ready_at']) - now) + 1} с"
+        elif h.get("last_error"):
+            why = f"попыток {h.get('tries') or 0}: {h['last_error'][:80]}"
+        elif h.get("tries"):
+            why = f"попыток {h['tries']}: нет ордера с потерей до {cfg['max_loss']:g} TON"
+        else:
+            why = "продам на следующем проходе"
+        lines.append(f"• {title} (куплен за {cost:g}) — {why}")
+    if not lines:
+        return ""
+    more = f"\n…и ещё {len(lines) - limit}" if len(lines) > limit else ""
+    return "\n".join(lines[:limit]) + more
+
+
 def settings_text(cfg: dict) -> str:
     cols = ", ".join(cfg["collections"]) if cfg["collections"] else "все"
     return (f"🎯 Цель: {cfg['target']} баллов\n"
@@ -230,6 +254,7 @@ def settings_text(cfg: dict) -> str:
             f"⏱ Пауза между сделками: {cfg['interval']}–{int(cfg['interval']) * 1.3:.0f} с (случайно)\n"
             f"🔓 Только передаваемые (без замка): {'да' if cfg.get('transferable_only', True) else 'нет'}\n"
             f"⌛ Держать подарок перед продажей: {cfg['hold_min']:g} мин\n"
+            f"📦 Не покупать, пока непроданных: {cfg['max_held']}\n"
             f"🏪 Непроданное выставлять за цену покупки: "
             f"{'да' if cfg['list_fallback'] else 'нет'}")
 
@@ -516,6 +541,16 @@ class Farm:
             self.handle_held()
             save(cfg)
         if self.unsold() >= int(cfg["max_held"]):
+            self.idle_since = self.idle_since or time.time()
+            quiet = time.time() - self.idle_since
+            if quiet >= IDLE_FIRST and time.time() - self.idle_sent >= IDLE_REPEAT:
+                self.idle_sent = time.time()
+                lst = (" Если ордеров на них мало, они уйдут на продажу по цене покупки после "
+                       f"{LIST_AFTER} попыток." if cfg["list_fallback"] else "")
+                self.notify(f"⏸ {int(quiet // 60)} мин не покупаю: в руках {self.unsold()} "
+                            f"непроданных подарков (лимит «📦 Непроданных» — {cfg['max_held']}). "
+                            f"Жду, пока они продадутся в ордера.{lst}\n\n{held_text(cfg)}",
+                            "status")
             return "жду продажи непроданных подарков"
 
         try:
