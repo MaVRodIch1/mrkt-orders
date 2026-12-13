@@ -28,7 +28,9 @@ Order endpoints (from the web app, cdn.tgmrkt.io):
 Prices are nanoTON integers (1 TON = 10**9). Errors come back as RuntimeError
 with the HTTP status and body, e.g. INSUFFICIENT_ORDER_CREATOR_BALANCE.
 """
+import re
 import time
+from datetime import datetime, timezone
 
 import requests
 
@@ -46,6 +48,26 @@ GIFT_FILTERS = {
     "tgCanBeCraftedFrom": None, "removeSelfSales": None, "isTransferable": None,
     "availableForStaking": None, "forGame": None,
 }
+
+
+def parse_time(v) -> datetime | None:
+    """API time -> aware datetime. ISO with any fraction length ("...00.1234567Z"),
+    or epoch seconds / milliseconds. None when empty or unreadable."""
+    if v in (None, ""):
+        return None
+    if isinstance(v, (int, float)):
+        return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, timezone.utc)
+    m = re.match(r"(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$",
+                 str(v).strip())
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    frac = (frac or "")[:7].ljust(7, "0") if frac else ""   # "." + 6 digits
+    tz = "+00:00" if not tz or tz == "Z" else (tz if ":" in tz else tz[:3] + ":" + tz[3:])
+    try:
+        return datetime.fromisoformat(base + frac + tz)
+    except ValueError:
+        return None
 
 
 def to_nano(ton) -> int:
@@ -297,5 +319,9 @@ class MrktClient:
 
     @staticmethod
     def is_active(order: dict) -> bool:
-        return not order.get("finishedAt") and \
-            (order.get("completedQuantity") or 0) < (order.get("totalQuantity") or 1)
+        """As the web app decides: not filled yet and its end time is still ahead.
+        finishedAt / endAt hold the order's expiry time, they are set on live orders too."""
+        if int(order.get("completedQuantity") or 0) >= int(order.get("totalQuantity") or 1):
+            return False
+        when = parse_time(order.get("finishedAt") or order.get("endAt"))
+        return when is None or when > datetime.now(timezone.utc)

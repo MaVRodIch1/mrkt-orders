@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timezone
 
 from . import config
-from .client import from_nano, to_nano
+from .client import MrktClient, from_nano, parse_time, to_nano
 
 FILE = config.ROOT / "farm.json"
 LEADERBOARD = "playhub_happy_new_gifts_tournament"
@@ -121,12 +121,7 @@ def gift_title(g: dict) -> str:
 
 
 def _date(v):
-    if not v:
-        return None
-    try:
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    return parse_time(v)
 
 
 def transfer_locked(g: dict) -> bool:
@@ -153,9 +148,7 @@ def accepts(order: dict, g: dict) -> bool:
     """Would this buy order take this gift?"""
     if order.get("isMine"):
         return False
-    if int(order.get("totalQuantity") or 1) - int(order.get("completedQuantity") or 0) <= 0:
-        return False
-    if order.get("finishedAt"):
+    if not MrktClient.is_active(order):
         return False
     if order.get("collectionName") != g.get("collectionName"):
         return False
@@ -403,12 +396,15 @@ class Farm:
                 f"{from_nano(o['priceMaxNanoTONs']):g} = "
                 + (f"−{from_nano(cost):.3f} TON" if cost >= 0 else f"+{from_nano(-cost):.3f} TON прибыль"))
 
+    def where(self) -> str:
+        return ", ".join(self.cfg["collections"]) if self.cfg["collections"] else "все"
+
     def why_idle(self, best: list, bal) -> str:
         """Why no deal was made, from the pass's full candidate list (best first)."""
         cfg = self.cfg
         if not self.scan["gifts"]:
-            return (f"На витрине нет подарков дешевле {cfg['max_price']:g} TON в выбранных "
-                    "коллекциях. Подними «🏷 Макс. цена» или поменяй коллекции.")
+            return (f"В коллекциях ({self.where()}) нет подарков на продаже дешевле "
+                    f"{cfg['max_price']:g} TON. Подними «🏷 Макс. цена» или поменяй коллекции.")
         if not best:
             return (f"Самых дешёвых подарков просмотрено: {self.scan['gifts']}, но ни под один нет "
                     "подходящего чужого ордера. Жду, пока появятся ордера.")
@@ -427,8 +423,9 @@ class Farm:
         cfg, st, now = self.cfg, self.cfg["stats"], time.time()
         if self.first_pass:
             self.first_pass = False
-            lines = [f"🔎 Первый проход. Подарков на витрине просмотрено: {self.scan['gifts']}, "
-                     f"из них с подходящим ордером: {self.scan['matched']}."]
+            lines = [f"🔎 Первый проход. Коллекции: {self.where()}.",
+                     f"Самых дешёвых подарков просмотрено: {self.scan['gifts']}, "
+                     f"из них с подходящим чужим ордером: {self.scan['matched']}."]
             if best:
                 lines.append("Самые дешёвые сделки:")
                 lines += [f"{n}. {self.deal_text(d)}" for n, d in enumerate(best[:3], 1)]
