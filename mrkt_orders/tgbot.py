@@ -1601,7 +1601,8 @@ def admin_router() -> Router:
 
 async def on_error(event: ErrorEvent, app: App):
     exc = event.exception
-    log.error("handler error", exc_info=exc)
+    if not isinstance(exc, NoAccount):      # "no account yet" is a normal state, not a crash
+        log.error("handler error", exc_info=exc)
     upd = event.update
     target = upd.callback_query.message if upd.callback_query else upd.message
     if isinstance(exc, NoAccount):
