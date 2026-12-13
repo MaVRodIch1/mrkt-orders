@@ -15,6 +15,13 @@ Order endpoints (from the web app, cdn.tgmrkt.io):
                                  -> everyone's orders {orders: [... isMine], cursor}
     POST /orders/top             {collectionName, modelName, backdropName, symbolName}
                                  -> best order for those attributes {priceMaxNanoTONs, ...}
+    POST /orders/fill/           {orderId, giftIds}  -> sell own gifts into an order
+    POST /gifts/saling           {<gift filters>, ordering, lowToHigh, cursor, count}
+                                 -> gifts listed by others {gifts: [... salePrice], cursor}
+    POST /gifts/buy              {ids: [id], prices: {id: salePrice}}
+    POST /gifts                  {isListed, <gift filters>, cursor, count} -> own gifts
+    POST /gifts/sale             {ids, price}    POST /gifts/sale/cancel {ids}
+    GET  /leaderboard/<id>       ?offset&count&get-finished -> {me: {points}, ...}
     GET  /balance, GET /configs, GET /gifts/collections,
     POST /gifts/models|backdrops|symbols {collections: [name]}
 
@@ -219,6 +226,65 @@ class MrktClient:
             if not cursor or len(orders) < 20:
                 break
         return out[:limit]
+
+    def fill_order(self, order_id, gift_ids) -> dict:
+        """Sell own gifts into someone's buy order."""
+        return self._post("/orders/fill/", {"orderId": order_id, "giftIds": list(gift_ids)},
+                          safe=False)
+
+    # ── gifts on sale / own gifts ────────────────────────────────────────────
+
+    def saling(self, collections=(), count: int = 20, cursor: str = "",
+               cheap_first: bool = True) -> dict:
+        """Gifts listed for sale by others, cheapest first -> {gifts: [...], cursor}.
+        Each gift: id, collectionName, modelName, backdropName, symbolName,
+        salePrice (nanoTON), nextTransferDate, isMine, isOnSale, ..."""
+        return self._post("/gifts/saling", {
+            **GIFT_FILTERS, "isPremarket": False, "giftType": "Upgraded",
+            "collectionNames": list(collections), "removeSelfSales": True,
+            "ordering": "Price", "lowToHigh": bool(cheap_first), "query": None,
+            "count": int(count), "cursor": cursor,
+        }) or {}
+
+    def buy_gift(self, gift_id, price_nano: int):
+        """Buy a listed gift. The price must match the listing (GIFT_PRICE_CHANGED otherwise)."""
+        return self._post("/gifts/buy", {"ids": [gift_id], "prices": {gift_id: int(price_nano)}},
+                          safe=False)
+
+    def gift(self, gift_id) -> dict:
+        return self._get(f"/gifts/gift/{gift_id}") or {}
+
+    def my_gifts(self, listed: bool, limit: int = 100) -> list:
+        out, cursor = [], ""
+        while len(out) < limit:
+            page = self._post("/gifts", {
+                **GIFT_FILTERS, "isListed": bool(listed), "ordering": "None",
+                "lowToHigh": False, "query": None, "count": 20, "cursor": cursor,
+            }) or {}
+            gifts = page.get("gifts") or []
+            out.extend(gifts)
+            cursor = page.get("cursor")
+            if not cursor or len(gifts) < 20:
+                break
+        return out[:limit]
+
+    def list_gifts(self, gift_ids, price_nano: int):
+        """Put own gifts on sale at one price."""
+        return self._post("/gifts/sale", {"ids": list(gift_ids), "price": int(price_nano)},
+                          safe=False)
+
+    def cancel_sale(self, gift_ids):
+        return self._post("/gifts/sale/cancel", {"ids": list(gift_ids)}, safe=False)
+
+    # ── account / events ─────────────────────────────────────────────────────
+
+    def me(self) -> dict:
+        return self._get("/me") or {}
+
+    def leaderboard(self, leaderboard_id: str, offset: int = 0, count: int = 20) -> dict:
+        """Event leaderboard; `me` holds own points and place."""
+        return self._get(f"/leaderboard/{leaderboard_id}",
+                         {"offset": offset, "count": count, "get-finished": "false"}) or {}
 
     @staticmethod
     def is_active(order: dict) -> bool:

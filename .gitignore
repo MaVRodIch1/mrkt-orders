@@ -12,3 +12,4 @@ venv/
 orders.json
 sessions/
 autobid.json
+farm.json

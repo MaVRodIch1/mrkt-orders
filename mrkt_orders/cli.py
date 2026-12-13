@@ -263,6 +263,11 @@ def cmd_cancel(cl, args):
             print(f"❌ {oid}: {e}")
 
 
+def cmd_farm(cl, args):
+    from .farm import run
+    run(cl)
+
+
 def cmd_autobid(cl, args):
     from .autobid import run
     run(cl)
@@ -324,6 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("autobid", help="авто-перебив по autobid.json (настраивается в меню, пункт 9)") \
         .set_defaults(fn=cmd_autobid)
+    sub.add_parser("farm", help="фарм баллов ивента по farm.json (настраивается в боте)") \
+        .set_defaults(fn=cmd_farm)
 
     sub.add_parser("setup", help="настройка: API-ключи, вход в Telegram, прокси")
     sub.add_parser("bot", help="Telegram-бот (то же, что запуск без команды)")

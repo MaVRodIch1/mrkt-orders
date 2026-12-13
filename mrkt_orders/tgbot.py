@@ -29,7 +29,7 @@ from aiogram.types import (BotCommand, CallbackQuery, ErrorEvent, InlineKeyboard
                            InlineKeyboardMarkup, Message)
 from telethon import errors as tg_errors
 
-from . import autobid, config
+from . import autobid, config, farm
 from .cli import attr_names, connect, floor_of
 from .client import MrktClient, from_nano, normalize_proxy, to_nano
 from .tg import _client, session_user
@@ -160,6 +160,9 @@ class App:
         self.login: dict | None = None
         self.pin: str | None = None
         self._sent: dict = {}
+        self.fcfg = farm.load()
+        self.ftask: asyncio.Task | None = None
+        self.fstop = asyncio.Event()
 
     # owners
     @staticmethod
@@ -231,6 +234,21 @@ class App:
             return
         if mode == "off" and kind != "buy":
             return
+        self._push(text, kind)
+
+    def farm_notify(self, text: str, kind: str):
+        """Called from the farming thread. "some": every 10th deal with a summary."""
+        mode = self.fcfg.get("notify", "some")
+        if kind == "buy" and mode != "all":
+            deals = self.fcfg["stats"]["deals"]
+            if mode == "off" or deals % 10:
+                return
+            text = f"{text}\n\n{farm.summary(self.fcfg)}"
+        elif kind in ("move", "info") and mode != "all":
+            return
+        self._push(text, kind)
+
+    def _push(self, text: str, kind: str):
         if kind == "error":
             # The same error every 15 s (e.g. no balance) — at most once per 10 min.
             now = time.time()
@@ -312,6 +330,66 @@ class App:
         autobid.save(self.cfg)
         return cancelled
 
+    # points farming
+    @property
+    def farming(self) -> bool:
+        return self.ftask is not None and not self.ftask.done()
+
+    async def start_farm(self, resumed=False) -> str | None:
+        if self.farming:
+            return None
+        try:
+            await self.client()
+        except NoAccount:
+            return "Сначала добавь торгующий аккаунт."
+        self.fstop = asyncio.Event()
+        if not resumed:
+            farm.reset_stats(self.fcfg)
+        self.fcfg["running"] = True
+        farm.save(self.fcfg)
+        self.ftask = asyncio.create_task(self._farm_loop())
+        if resumed:
+            await self.send_all("🎯 Фарм баллов снова запущен после перезапуска бота.")
+        return None
+
+    async def _farm_loop(self):
+        cfg = self.fcfg
+        try:
+            cl = await self.client()
+            fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify)
+            while not self.fstop.is_set():
+                try:
+                    await asyncio.to_thread(fm.tick)
+                except farm.Done as e:
+                    cfg["running"] = False
+                    farm.save(cfg)
+                    await self.send_all(f"{esc(e)}\n\n{esc(farm.summary(cfg))}",
+                                        kb([("🎯 Фарм баллов", "fm")]))
+                    return
+                except RuntimeError as e:
+                    self.farm_notify(f"❌ Фарм: {e}", "error")
+                farm.save(cfg)
+                try:
+                    await asyncio.wait_for(self.fstop.wait(), timeout=fm.pause())
+                except asyncio.TimeoutError:
+                    pass
+        except Exception as e:
+            log.exception("farm loop")
+            cfg["running"] = False
+            farm.save(cfg)
+            await self.send_all(f"❌ Фарм остановлен из-за ошибки: {esc(e)}")
+
+    async def stop_farm(self):
+        self.fstop.set()
+        if self.ftask:
+            try:
+                await self.ftask
+            except Exception:
+                pass
+        self.ftask = None
+        self.fcfg["running"] = False
+        farm.save(self.fcfg)
+
     async def cancel_item_order(self, it: dict):
         if not it.get("current"):
             return
@@ -361,13 +439,17 @@ async def main_screen(event, state: FSMContext, app: App, note: str = ""):
     await state.set_state(None)
     sess = current_session()
     auto = "▶ работает" if app.running else "⏹ остановлен"
+    fst = app.fcfg["stats"]
+    fpts = "" if fst.get("points") is None else f", баллы {fst['points']}/{app.fcfg['target']}"
+    fauto = ("▶ работает" if app.farming else "⏹ остановлен") + fpts
     text = (f"{note}\n\n" if note else "") + (
         "🏪 <b>Ордера @mrkt</b>\n\n"
         f"👤 Аккаунт: <b>{esc(account_label(sess))}</b>\n"
-        f"🤖 Авто-перебив: {auto}, позиций {len(app.cfg['items'])}")
+        f"🤖 Авто-перебив: {auto}, позиций {len(app.cfg['items'])}\n"
+        f"🎯 Фарм баллов: {fauto}")
     rows = [[("💰 Баланс", "bal"), ("📋 Мои ордера", "ord")],
             [("➕ Новый ордер", "new"), ("📊 Цены", "px")],
-            [("🤖 Авто-перебив", "ab")],
+            [("🤖 Авто-перебив", "ab"), ("🎯 Фарм баллов", "fm")],
             [("👤 Аккаунты", "acc"), ("⚙️ Настройки", "set")]]
     if not sess:
         rows.insert(0, [("👤 Добавить торгующий аккаунт", "acc:login")])
@@ -557,6 +639,30 @@ async def ab_item_screen(event, state, app: App, iid: str, note=""):
             [("⏸ Выключить" if it.get("enabled") else "▶ Включить", f"ae:{iid}:toggle"),
              ("♻️ Сбросить счётчик", f"ae:{iid}:reset")],
             [("🗑 Удалить", f"ae:{iid}:del"), ("« Назад", "ab")]]
+    await show(event, state, text, kb(*rows))
+
+
+FARM_NOTIFY = {"all": "каждая сделка", "some": "каждые 10 сделок", "off": "только итог и ошибки"}
+
+
+async def farm_screen(event, state, app: App, note=""):
+    await state.set_state(None)
+    cfg = app.fcfg
+    text = (f"{note}\n\n" if note else "") + (
+        f"🎯 <b>Фарм баллов ивента</b> — {'▶ работает' if app.farming else '⏹ остановлен'}\n\n"
+        "Покупает самые дешёвые подарки и сразу продаёт их в чужие ордера. "
+        "Каждая покупка = +1 балл, платишь только комиссию и разницу цен.\n\n"
+        f"{esc(farm.summary(cfg))}\n\n"
+        f"{esc(farm.settings_text(cfg))}\n"
+        f"🔔 Уведомления: {FARM_NOTIFY[cfg.get('notify', 'some')]}")
+    run = [("⏹ Остановить", "fm:stop")] if app.farming else [("▶ Запустить", "fm:run")]
+    rows = [run,
+            [("🎯 Цель", "fm:s:target"), ("💸 Бюджет", "fm:s:budget")],
+            [("🏷 Макс. цена", "fm:s:max_price"), ("📉 Потеря/сделка", "fm:s:max_loss")],
+            [("🗂 Коллекции", "fm:cols"), ("⏱ Пауза", "fm:s:interval")],
+            [("🏪 Выставлять непроданное: " + ("да" if cfg["list_fallback"] else "нет"), "fm:lf")],
+            [("🔔 " + FARM_NOTIFY[cfg.get("notify", "some")], "fm:nt"), ("🔄 Обновить", "fm")],
+            BACK]
     await show(event, state, text, kb(*rows))
 
 
@@ -969,6 +1075,73 @@ def admin_router() -> Router:
                   "interval": "⏱ Как часто проверять, в секундах (минимум 3):"}[f]
         await ask_value(cb, state, f"set.{f}", prompt, "ab:set")
 
+    # points farming
+    @r.callback_query(F.data == "fm")
+    async def fm(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await farm_screen(cb, state, app)
+
+    @r.callback_query(F.data == "fm:run")
+    async def fm_run(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        cfg = app.fcfg
+        await show(cb, state,
+                   "🎯 <b>Запустить фарм?</b>\n\n"
+                   f"• Будет покупать подарки до {num(cfg['max_price'])} TON и сразу продавать их "
+                   f"в чужие ордера, теряя не больше {num(cfg['max_loss'])} TON на сделке.\n"
+                   f"• Остановится на {cfg['target']} баллах, при потере {num(cfg['budget'])} TON "
+                   "или в конце ивента.\n"
+                   "• На балансе @mrkt должно быть хотя бы столько TON, сколько стоит подарок.\n\n"
+                   "⚠️ Правила ивента: @mrkt может снять баллы за использование стороннего софта "
+                   "и мультиаккаунты. Запуская, ты принимаешь этот риск.",
+                   kb([("✅ Запустить", "fm:go")], [("« Назад", "fm")]))
+
+    @r.callback_query(F.data == "fm:go")
+    async def fm_go(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳")
+        err = await app.start_farm()
+        await farm_screen(cb, state, app, f"❌ {err}" if err else "▶ Фарм запущен.")
+
+    @r.callback_query(F.data == "fm:stop")
+    async def fm_stop(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer("⏳ Останавливаю после текущей сделки…")
+        await app.stop_farm()
+        await farm_screen(cb, state, app, "⏹ Фарм остановлен.")
+
+    @r.callback_query(F.data.in_({"fm:lf", "fm:nt"}))
+    async def fm_toggle(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        cfg = app.fcfg
+        if cb.data == "fm:lf":
+            cfg["list_fallback"] = not cfg["list_fallback"]
+        else:
+            order = list(FARM_NOTIFY)
+            cfg["notify"] = order[(order.index(cfg.get("notify", "some")) + 1) % len(order)]
+        farm.save(cfg)
+        await farm_screen(cb, state, app)
+
+    @r.callback_query(F.data.startswith("fm:s:"))
+    async def fm_set(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        f = cb.data[5:]
+        prompt = {"target": "🎯 Сколько баллов набрать (например <code>310</code>):",
+                  "budget": "💸 Сколько TON максимум можно потерять за весь фарм "
+                            "(комиссии + разница цен), например <code>15</code>:",
+                  "max_price": "🏷 Максимальная цена одного подарка в TON "
+                               "(столько должно быть на балансе), например <code>5</code>:",
+                  "max_loss": "📉 Максимальная потеря на одной сделке в TON, "
+                              "например <code>0.15</code>:",
+                  "interval": "⏱ Пауза между сделками в секундах (минимум 5):"}[f]
+        await ask_value(cb, state, f"fm.{f}", prompt, "fm")
+
+    @r.callback_query(F.data == "fm:cols")
+    async def fm_cols(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        await ask_value(cb, state, "fm.collections",
+                        "🗂 Напиши коллекции через запятую (например "
+                        "<code>Lol Pop, Desk Calendar</code>) или <code>все</code> — "
+                        "тогда берутся самые дешёвые подарки по всему рынку.", "fm")
+
     @r.callback_query(F.data.startswith("ab:i:"))
     async def ab_item_cb(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
@@ -1063,6 +1236,26 @@ def admin_router() -> Router:
             config.save_env({"MRKT_PROXY": msg.text.strip()})
             app.reset_client()
             return await settings_screen(msg, state, "✅ Прокси сохранён.")
+        if field == "fm.collections":
+            text = msg.text.strip()
+            if text.lower() in ("все", "всё", "all", "-", "0"):
+                names, bad = [], []
+            else:
+                known = {}
+                for c in await app.get_collections():
+                    known[c["name"].lower()] = c["name"]
+                    if c.get("title"):
+                        known[str(c["title"]).lower()] = c["name"]
+                asked = [x.strip() for x in text.split(",") if x.strip()]
+                names = [known[x.lower()] for x in asked if x.lower() in known]
+                bad = [x for x in asked if x.lower() not in known]
+            if bad:
+                return await show(msg, state, f"❌ Не нашёл коллекции: {esc(', '.join(bad))}. "
+                                               "Напиши ещё раз.", kb([("✖ Отмена", "fm")]))
+            await state.set_state(None)
+            app.fcfg["collections"] = sorted(set(names))
+            farm.save(app.fcfg)
+            return await farm_screen(msg, state, app, "✅ Сохранено.")
         parts = field.split(".")
         key = parts[1] if len(parts) > 1 else ""
         try:
@@ -1101,6 +1294,12 @@ def admin_router() -> Router:
                 it[key] = (val or None) if key == "start" else val
                 autobid.save(app.cfg)
             return await ab_item_screen(msg, state, app, iid, "✅ Сохранено.")
+        if field.startswith("fm."):
+            if key in ("target", "interval"):
+                val = max(5 if key == "interval" else 1, int(val))
+            app.fcfg[key] = val
+            farm.save(app.fcfg)
+            return await farm_screen(msg, state, app, "✅ Сохранено.")
         if field.startswith("set."):
             app.cfg[key] = max(3, int(val)) if key == "interval" else val
             autobid.save(app.cfg)
@@ -1427,6 +1626,11 @@ async def _main():
         if err:
             app.cfg["running"] = False
             autobid.save(app.cfg)
+    if app.fcfg.get("running"):
+        err = await app.start_farm(resumed=True)
+        if err:
+            app.fcfg["running"] = False
+            farm.save(app.fcfg)
     try:
         await dp.start_polling(bot, handle_signals=False)
     finally:
@@ -1434,6 +1638,10 @@ async def _main():
             app.stop_event.set()
             app.cfg["running"] = True  # resume on next start
             autobid.save(app.cfg)
+        if app.farming:
+            app.fstop.set()
+            app.fcfg["running"] = True
+            farm.save(app.fcfg)
         await bot.session.close()
 
 

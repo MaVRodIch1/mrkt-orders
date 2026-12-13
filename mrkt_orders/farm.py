@@ -1,0 +1,428 @@
+"""
+Points farming for @mrkt events (Happy New Gifts: +1 point per gift purchase).
+
+One deal = buy the cheapest listed gift and sell it straight into someone's buy order:
+  - look at the cheapest listings (all collections or the chosen ones);
+  - for each, find the best foreign order that accepts that gift
+    (same collection, model/backdrop/symbol either "any" or equal, transfer lock ok);
+  - deal cost = listing price - order price × (1 - sales fee);
+  - take the cheapest deal within the per-deal loss limit, buy it, fill the order.
+
+If the order is gone by the time the gift is ours, the gift is kept and offered to
+orders again on the next passes; after a few failed passes it can be listed at the
+price it was bought for (only the fee is lost when it sells).
+
+Stops at the target points (read from the event leaderboard), when the total loss
+reaches the budget, or when the event ends. Gifts that already went through this
+account are never bought again: a repeat deal with the same gift gives no point.
+
+State lives in farm.json next to the project.
+"""
+import json
+import random
+import time
+from datetime import datetime, timezone
+
+from . import config
+from .client import from_nano, to_nano
+
+FILE = config.ROOT / "farm.json"
+LEADERBOARD = "playhub_happy_new_gifts_tournament"
+EVENT_END = "2026-12-14T14:30:00Z"
+
+DEFAULTS = {
+    "target": 310,          # stop at this many event points
+    "budget": 10.0,         # TON: max total loss (fees + spread) for the whole run
+    "max_price": 5.0,       # TON: never buy a gift dearer than this
+    "max_loss": 0.15,       # TON: max loss per deal
+    "collections": [],      # [] = all
+    "interval": 20,         # seconds between deals
+    "list_fallback": True,  # unsold gift after LIST_AFTER passes -> list at cost
+    "max_held": 3,          # pause buying while this many gifts are stuck unsold
+    "leaderboard": LEADERBOARD,
+    "running": False,
+    "notify": "some",       # all | some (every 10th deal) | off
+}
+LIST_AFTER = 10
+SCAN_PAGES = 2          # 2 × 20 cheapest listings per pass
+MAX_BOOKS = 6           # order books fetched per pass (one per collection)
+
+
+def _stats():
+    return {"deals": 0, "spent": 0, "received": 0, "points": None,
+            "start_points": None, "finish": None, "started": None}
+
+
+# ── storage ──────────────────────────────────────────────────────────────────
+
+def load() -> dict:
+    try:
+        data = json.loads(FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    out = {**DEFAULTS, **(data if isinstance(data, dict) else {})}
+    out["stats"] = {**_stats(), **(out.get("stats") or {})}
+    out["traded"] = list(out.get("traded") or [])
+    out["held"] = dict(out.get("held") or {})
+    return out
+
+
+def save(cfg: dict):
+    FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def reset_stats(cfg: dict):
+    """New run: counters from zero. Traded ids and held gifts are kept."""
+    cfg["stats"] = _stats()
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def gift_title(g: dict) -> str:
+    name = g.get("title") or g.get("collectionTitle") or g.get("collectionName") or "?"
+    num = g.get("number")
+    model = g.get("modelTitle") or g.get("modelName")
+    return f"{name}{f' #{num}' if num else ''}{f' ({model})' if model else ''}"
+
+
+def _date(v):
+    if not v:
+        return None
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def transfer_locked(g: dict) -> bool:
+    d = _date(g.get("nextTransferDate"))
+    return bool(d and d > datetime.now(timezone.utc))
+
+
+def norm_fee(v) -> float | None:
+    """salesFee may come as 0.02, 2 (%) or 200 (basis points)."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    if v < 1:
+        return v
+    if v <= 100:
+        return v / 100
+    return v / 10000
+
+
+def accepts(order: dict, g: dict) -> bool:
+    """Would this buy order take this gift?"""
+    if order.get("isMine"):
+        return False
+    if int(order.get("totalQuantity") or 1) - int(order.get("completedQuantity") or 0) <= 0:
+        return False
+    if order.get("finishedAt"):
+        return False
+    if order.get("collectionName") != g.get("collectionName"):
+        return False
+    for k in ("modelName", "backdropName", "symbolName"):
+        if order.get(k) and order.get(k) != g.get(k):
+            return False
+    if order.get("isTransferable") and transfer_locked(g):
+        return False
+    return True
+
+
+def best_order(book: list, g: dict) -> dict | None:
+    best = None
+    for o in book:
+        if accepts(o, g) and (best is None or
+                              int(o["priceMaxNanoTONs"]) > int(best["priceMaxNanoTONs"])):
+            best = o
+    return best
+
+
+def loss(cfg: dict) -> int:
+    """Realised loss in nanoTON: paid for closed deals minus what came back."""
+    st = cfg["stats"]
+    inflight = sum(int(h.get("cost") or 0) for h in cfg["held"].values())
+    return int(st["spent"]) - int(st["received"]) - inflight
+
+
+def summary(cfg: dict) -> str:
+    st = cfg["stats"]
+    pts = st.get("points")
+    pts_s = "?" if pts is None else str(pts)
+    lost = from_nano(loss(cfg))
+    per = f", ≈{abs(lost) / st['deals']:.3f} TON за сделку" if st["deals"] else ""
+    money = (f"Потрачено на комиссии и спред: {lost:.3f} TON из {cfg['budget']:g}{per}"
+             if lost >= 0 else f"Заработано на сделках: {-lost:.3f} TON{per}")
+    held = len(cfg["held"])
+    return (f"Баллы: {pts_s} / {cfg['target']}\n"
+            f"Сделок: {st['deals']}\n"
+            + money
+            + (f"\nВ руках непроданных подарков: {held}" if held else ""))
+
+
+def settings_text(cfg: dict) -> str:
+    cols = ", ".join(cfg["collections"]) if cfg["collections"] else "все"
+    return (f"🎯 Цель: {cfg['target']} баллов\n"
+            f"💸 Бюджет на потери: {cfg['budget']:g} TON\n"
+            f"🏷 Макс. цена подарка: {cfg['max_price']:g} TON\n"
+            f"📉 Макс. потеря на сделке: {cfg['max_loss']:g} TON\n"
+            f"🗂 Коллекции: {cols}\n"
+            f"⏱ Пауза между сделками: {cfg['interval']} с\n"
+            f"🏪 Непроданное выставлять за цену покупки: "
+            f"{'да' if cfg['list_fallback'] else 'нет'}")
+
+
+# ── the farmer ───────────────────────────────────────────────────────────────
+
+class Done(Exception):
+    """Farming finished (target, budget, event end). The message says why."""
+
+
+class Farm:
+    def __init__(self, cl, cfg: dict, notify=None):
+        self.cl = cl
+        self.cfg = cfg
+        self.notify = notify or (lambda text, kind: print(text))
+        self.fee = 0.02
+        self.min_sale = None
+        self._books: dict = {}
+        try:
+            me = cl.me() or {}
+            fee = norm_fee(me.get("salesFee"))
+            conf = cl.configs() or {}
+            self.fee = fee or norm_fee(conf.get("salesFee")) or 0.02
+            if conf.get("minSalePrice"):
+                self.min_sale = int(conf["minSalePrice"])
+        except RuntimeError:
+            pass
+        st = cfg["stats"]
+        if not st.get("started"):
+            st["started"] = time.time()
+
+    # points / limits
+
+    def refresh_points(self):
+        st = self.cfg["stats"]
+        try:
+            lb = self.cl.leaderboard(self.cfg.get("leaderboard") or LEADERBOARD) or {}
+        except RuntimeError as e:
+            self.notify(f"⚠️ Не удалось прочитать баллы ивента: {e}", "error")
+            return
+        me = lb.get("me") or {}
+        if isinstance(me.get("points"), (int, float)):
+            st["points"] = int(me["points"])
+            if st.get("start_points") is None:
+                st["start_points"] = st["points"]
+        finish = (lb.get("timeRange") or {}).get("finishAt") or lb.get("finishAt")
+        if finish:
+            st["finish"] = finish
+
+    def check_stop(self):
+        cfg, st = self.cfg, self.cfg["stats"]
+        if st.get("points") is not None and st["points"] >= int(cfg["target"]):
+            raise Done(f"🏁 Цель достигнута: {st['points']} баллов.")
+        end = _date(st.get("finish") or EVENT_END)
+        if end and datetime.now(timezone.utc) >= end:
+            raise Done("🏁 Ивент закончился.")
+        if loss(cfg) >= to_nano(cfg["budget"]):
+            raise Done(f"🏁 Бюджет на потери исчерпан ({from_nano(loss(cfg)):.3f} TON).")
+
+    # market data
+
+    def book(self, collection: str) -> list:
+        hit = self._books.get(collection)
+        if hit and time.time() - hit[0] < 30:
+            return hit[1]
+        data = self.cl.orders(collection, pages=2)
+        self._books[collection] = (time.time(), data)
+        return data
+
+    def proceeds(self, order: dict) -> int:
+        return int(int(order["priceMaxNanoTONs"]) * (1 - self.fee))
+
+    def candidates(self) -> list:
+        """(cost, gift, order) for the cheapest listings, best deal first."""
+        cfg = self.cfg
+        max_price = to_nano(cfg["max_price"])
+        traded = set(cfg["traded"]) | set(cfg["held"])
+        gifts, cursor = [], ""
+        for _ in range(SCAN_PAGES):
+            page = self.cl.saling(cfg["collections"], count=20, cursor=cursor)
+            batch = page.get("gifts") or []
+            gifts.extend(batch)
+            cursor = page.get("cursor")
+            if not cursor or len(batch) < 20 or \
+                    int(batch[-1].get("salePrice") or 0) > max_price:
+                break
+        gifts = [g for g in gifts if g.get("id") and g.get("salePrice")
+                 and not g.get("isMine") and g["id"] not in traded
+                 and int(g["salePrice"]) <= max_price]
+        out, books = [], 0
+        for g in gifts:
+            c = g.get("collectionName")
+            if c not in self._books or time.time() - self._books[c][0] >= 30:
+                if books >= MAX_BOOKS:
+                    continue
+                books += 1
+            o = best_order(self.book(c), g)
+            if o:
+                out.append((int(g["salePrice"]) - self.proceeds(o), g, o))
+        out.sort(key=lambda x: (x[0], int(x[1]["salePrice"])))
+        return out
+
+    # selling what we hold
+
+    def sell(self, gid: str, h: dict, order: dict) -> bool:
+        try:
+            self.cl.fill_order(order["id"], [gid])
+        except RuntimeError as e:
+            h["last_error"] = str(e)[:200]
+            self._books.pop(order.get("collectionName"), None)
+            return False
+        got = self.proceeds(order)
+        self.cfg["stats"]["received"] += got
+        self.cfg["held"].pop(gid, None)
+        return True
+
+    def handle_held(self):
+        cfg = self.cfg
+        for gid, h in list(cfg["held"].items()):
+            if h.get("listed"):
+                try:
+                    g = self.cl.gift(gid) or {}
+                except RuntimeError:
+                    continue
+                if g and g.get("isMine") is False:
+                    got = int(int(h["listed"]) * (1 - self.fee))
+                    cfg["stats"]["received"] += got
+                    cfg["held"].pop(gid, None)
+                    self.notify(f"💰 Продан выставленный {h.get('title', gid)} "
+                                f"за {from_nano(h['listed']):g} TON", "buy")
+                continue
+            g = h.get("gift") or {}
+            try:
+                o = best_order(self.book(g.get("collectionName")), g)
+            except RuntimeError:
+                o = None
+            if o and int(h["cost"]) - self.proceeds(o) <= to_nano(cfg["max_loss"]) and \
+                    self.sell(gid, h, o):
+                self.notify(f"💰 {h.get('title', gid)} продан в ордер за "
+                            f"{from_nano(o['priceMaxNanoTONs']):g} TON", "move")
+                continue
+            h["tries"] = int(h.get("tries") or 0) + 1
+            if cfg["list_fallback"] and h["tries"] >= LIST_AFTER:
+                price = max(int(h["cost"]), self.min_sale or 0)
+                try:
+                    self.cl.list_gifts([gid], price)
+                    h["listed"] = price
+                    self.notify(f"🏪 Ордеров под {h.get('title', gid)} нет — выставил за "
+                                f"{from_nano(price):g} TON", "info")
+                except RuntimeError as e:
+                    h["last_error"] = str(e)[:200]
+
+    def unsold(self) -> int:
+        return sum(1 for h in self.cfg["held"].values() if not h.get("listed"))
+
+    # one pass
+
+    def tick(self) -> str:
+        """One pass: points check, held gifts, then at most one new deal.
+        Raises Done when farming should stop."""
+        cfg, st = self.cfg, self.cfg["stats"]
+        self.refresh_points()
+        self.check_stop()
+        if cfg["held"]:
+            self.handle_held()
+            save(cfg)
+        if self.unsold() >= int(cfg["max_held"]):
+            return "жду продажи непроданных подарков"
+
+        try:
+            bal = int((self.cl.balance() or {}).get("hard") or 0)
+        except RuntimeError:
+            bal = None
+        deals = self.candidates()
+        max_loss = to_nano(cfg["max_loss"])
+        left = to_nano(cfg["budget"]) - loss(cfg)
+        deals = [d for d in deals if d[0] <= max_loss]
+        if deals and all(d[0] > left for d in deals):
+            raise Done(f"🏁 Бюджет на потери почти исчерпан: осталось {from_nano(left):.3f} TON, "
+                       f"а самая дешёвая сделка стоит {from_nano(deals[0][0]):.3f}.")
+        deals = [d for d in deals if d[0] <= left
+                 and (bal is None or int(d[1]["salePrice"]) <= bal)]
+        if not deals:
+            if bal is not None and bal < to_nano(0.1):
+                raise Done("🏁 На балансе почти нет TON — пополни и запусти снова.")
+            return "нет выгодных сделок, жду"
+
+        cost, g, o = deals[0]
+        gid, price = g["id"], int(g["salePrice"])
+        try:
+            self.cl.buy_gift(gid, price)
+        except RuntimeError as e:
+            text = str(e)
+            if "INSUFFICIENT" in text:
+                raise Done("🏁 Не хватает TON на балансе.")
+            cfg["traded"].append(gid)
+            save(cfg)
+            # A timeout does not say whether the purchase went through: ask.
+            try:
+                bought = (self.cl.gift(gid) or {}).get("isMine") is True
+            except RuntimeError:
+                bought = False
+            if not bought:
+                # sold to someone else / price changed: try another one next pass
+                return f"не купил {gift_title(g)}: {text[:120]}"
+
+        title = gift_title(g)
+        cfg["traded"].append(gid)
+        st["spent"] += price
+        st["deals"] += 1
+        if st.get("points") is not None:
+            st["points"] += 1      # leaderboard catches up on the next pass
+        h = {"cost": price, "title": title, "at": time.time(), "tries": 0,
+             "gift": {k: g.get(k) for k in ("collectionName", "modelName", "backdropName",
+                                            "symbolName", "nextTransferDate")}}
+        cfg["held"][gid] = h
+        save(cfg)
+        if self.sell(gid, h, o):
+            self.notify(f"🛒 {title}: купил {from_nano(price):g} → продал в ордер "
+                        f"{from_nano(o['priceMaxNanoTONs']):g} TON "
+                        f"(−{from_nano(cost):.3f}). Баллы ≈ {st['points'] if st.get('points') is not None else '?'}",
+                        "buy")
+        else:
+            self.notify(f"🛒 {title}: купил за {from_nano(price):g} TON, ордер уже ушёл — "
+                        f"продам позже. ({h.get('last_error', '')[:120]})", "buy")
+        save(cfg)
+        return "сделка"
+
+    def pause(self) -> float:
+        base = max(5, int(self.cfg.get("interval") or 20))
+        return base + random.uniform(0, base * 0.3)
+
+
+def run(cl):
+    """Console loop."""
+    cfg = load()
+    farm = Farm(cl, cfg)
+    print(settings_text(cfg))
+    print("\nФарм запущен. Ctrl+C — остановить.\n")
+    try:
+        while True:
+            try:
+                status = farm.tick()
+            except RuntimeError as e:
+                status = f"ошибка: {e}"
+            print(f"[{datetime.now():%H:%M:%S}] {status}\n{summary(cfg)}\n")
+            save(cfg)
+            time.sleep(farm.pause())
+    except Done as e:
+        save(cfg)
+        print(e)
+    except KeyboardInterrupt:
+        save(cfg)
+        print("\nОстановлено.")
+
