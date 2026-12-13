@@ -753,7 +753,9 @@ async def main_screen(event, state: FSMContext, app: App, note: str = ""):
             [("🤖 Авто-перебив", "ab"), ("🎯 Фарм баллов", "fm")],
             [("👤 Аккаунты", "acc"), ("⚙️ Настройки", "set")]]
     if len(accs) > 1:
-        rows.insert(3, [("👥 Все аккаунты: запуск / стоп", "all")])
+        rows.insert(0, mass_row(accs, "fm", "mm"))
+        rows[-1] = [("👥 Все аккаунты", "all"), ("👤 Аккаунты", "acc")]
+        rows.append([("⚙️ Настройки", "set")])
     if not sess:
         rows.insert(0, [("👤 Добавить торгующий аккаунт", "acc:login")])
     await show(event, state, text, kb(*rows))
@@ -1014,7 +1016,8 @@ async def acc_screen(event, state, app: App, note=""):
     if not files:
         lines.append("Аккаунтов пока нет.")
     if len(files) > 1:
-        rows.append([("👥 Запуск / стоп на всех", "all")])
+        rows.append(mass_row([app.account(f) for f in files], "fm", "all"))
+        rows.append([("👥 Все аккаунты: статус, цель, бюджет", "all")])
     rows += [[("📱 Войти по номеру (можно несколько)", "acc:login")],
              [("📎 Загрузить .session / .zip", "acc:file")], BACK]
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
@@ -1026,6 +1029,58 @@ def held_note(a: Account) -> str:
         return ""
     pause = " ⏸ ждёт продажи" if a.farming and unsold >= int(a.fcfg["max_held"]) else ""
     return f", непроданных {len(a.fcfg['held'])}{pause}"
+
+
+def mass_row(accs: list, kind: str, where: str) -> list:
+    """One tap: start or stop the farm ("fm") or auto-outbid ("ab") on every account.
+    where: "mm" — main menu, "all" — the all-accounts screen (where to come back)."""
+    on = sum(1 for a in accs if (a.farming if kind == "fm" else a.running))
+    icon, name = ("🎯", "фарм") if kind == "fm" else ("🤖", "перебив")
+    if not on:
+        return [(f"{icon} ▶ Запустить {name} на всех ({len(accs)})", f"{where}:{kind}:go")]
+    if on == len(accs):
+        return [(f"{icon} ⏹ Остановить {name} на всех ({on})", f"{where}:{kind}:off")]
+    return [(f"{icon} ▶ Запустить на остальных ({len(accs) - on})", f"{where}:{kind}:go"),
+            (f"⏹ Стоп всем ({on})", f"{where}:{kind}:off")]
+
+
+async def mass_start(app: App, kind: str) -> str:
+    farming = kind == "fm"
+    accs = app.all_accounts()
+    todo = [a for a in accs if not (a.farming if farming else a.running)]
+    idle = [] if farming else [a for a in todo if not autobid.has_work(a.cfg)]
+    todo = [a for a in todo if a not in idle]
+    name = "🎯 Фарм" if farming else "🤖 Авто-перебив"
+    if not todo and not idle:
+        return f"{name} уже идёт на всех аккаунтах."
+
+    async def one(a: Account):
+        try:
+            return await (a.start_farm() if farming else a.start_autobid())
+        except Exception as e:
+            return f"{type(e).__name__}: {e}"
+    errs = await asyncio.gather(*(one(a) for a in todo))
+    ok = sum(1 for e in errs if not e)
+    already = len(accs) - len(todo) - len(idle)
+    lines = [f"▶ {name} запущен на {ok} акк." + (f" Ещё {already} уже работали." if already else "")]
+    if idle:
+        lines.append("Нет позиций перебива, не запущен: " + ", ".join(esc(a.short) for a in idle) + ".")
+    lines += [f"❌ {esc(a.short)}: {esc(e)}" for a, e in zip(todo, errs) if e]
+    return "\n".join(lines)
+
+
+async def mass_stop(app: App, kind: str) -> str:
+    farming = kind == "fm"
+    on = [a for a in app.all_accounts() if (a.farming if farming else a.running)]
+    await asyncio.gather(*((a.stop_farm() if farming else a.stop_autobid(cancel_orders=False))
+                           for a in on), return_exceptions=True)
+    if not farming:
+        return (f"⏹ Авто-перебив остановлен на {len(on)} акк. Выставленные ордера остались; "
+                "снять их можно в «🤖 Авто-перебив» каждого аккаунта.")
+    held = sum(len(a.fcfg["held"]) for a in on)
+    return (f"⏹ Фарм остановлен на {len(on)} акк."
+            + (f" Непроданных подарков на руках: {held} — продадутся, когда запустишь снова."
+               if held else ""))
 
 
 async def all_screen(event, state, app: App, note=""):
@@ -1046,9 +1101,9 @@ async def all_screen(event, state, app: App, note=""):
     lines += ["", "Фарм каждого аккаунта идёт со своими настройками и своей статистикой; "
                   "перебив — со своими позициями. Свои ордера с разных аккаунтов друг друга "
                   "не перебивают."]
-    rows = [[("🎯 ▶ Фарм на всех", "all:fm:on"), ("🎯 ⏹ Стоп", "all:fm:off")],
-            [("🤖 ▶ Перебив на всех", "all:ab:on"), ("🤖 ⏹ Стоп", "all:ab:off")],
+    rows = [mass_row(accs, "fm", "all"),
             [("🎯 Цель — всем", "all:set:target"), ("💸 Бюджет — всем", "all:set:budget")],
+            mass_row(accs, "ab", "all"),
             [("🔄 Обновить", "all"), ("👤 Аккаунты", "acc")], BACK]
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
 
@@ -1623,37 +1678,15 @@ def admin_router() -> Router:
         await cb.answer()
         await all_screen(cb, state, app)
 
-    @r.callback_query(F.data == "all:fm:on")
-    async def all_farm_ask(cb: CallbackQuery, state: FSMContext, app: App):
-        await cb.answer()
-        accs = [a for a in app.all_accounts() if not a.farming]
-        if not accs:
-            return await all_screen(cb, state, app, "🎯 Фарм уже идёт на всех аккаунтах.")
-        await show(cb, state,
-                   f"🎯 <b>Запустить фарм на {len(accs)} акк.?</b>\n\n"
-                   + "\n".join(f"• {esc(a.short)}" for a in accs) + "\n\n"
-                   "Каждый аккаунт фармит со своими настройками (🎯 Фарм баллов у выбранного "
-                   "аккаунта → «📋 Эти настройки — всем аккаунтам») и своим балансом @mrkt.\n\n"
-                   "⚠️ Правила ивента: @mrkt может снять баллы за использование стороннего софта "
-                   "и мультиаккаунты. Запуская, ты принимаешь этот риск.",
-                   kb([("✅ Запустить на всех", "all:fm:go")], [("« Назад", "all")]))
+    MASS = {f"{w}:{k}:{a}" for w in ("mm", "all") for k in ("fm", "ab") for a in ("go", "off")}
 
-    @r.callback_query(F.data.in_({"all:fm:go", "all:ab:on"}))
-    async def all_start(cb: CallbackQuery, state: FSMContext, app: App):
-        await cb.answer("⏳ Подключаю аккаунты…")
-        is_farm = cb.data == "all:fm:go"
-        accs = app.all_accounts()
-
-        async def one(a: Account):
-            try:
-                return await (a.start_farm() if is_farm else a.start_autobid())
-            except Exception as e:
-                return f"{type(e).__name__}: {e}"
-        errs = await asyncio.gather(*(one(a) for a in accs))
-        ok = sum(1 for e in errs if not e)
-        lines = [f"{'🎯 Фарм' if is_farm else '🤖 Авто-перебив'} запущен на {ok} из {len(accs)}."]
-        lines += [f"❌ {esc(a.short)}: {esc(e)}" for a, e in zip(accs, errs) if e]
-        await all_screen(cb, state, app, "\n".join(lines))
+    @r.callback_query(F.data.in_(MASS | {"all:fm:on", "all:ab:on"}))
+    async def mass(cb: CallbackQuery, state: FSMContext, app: App):
+        where, kind, act = cb.data.split(":")
+        go = act in ("go", "on")      # "on": buttons of the old version still in the chat
+        await cb.answer("⏳ Запускаю на всех аккаунтах…" if go else "⏳ Останавливаю после текущей сделки…")
+        note = await (mass_start(app, kind) if go else mass_stop(app, kind))
+        await (main_screen if where == "mm" else all_screen)(cb, state, app, note)
 
     @r.callback_query(F.data.startswith("all:set:"))
     async def all_set(cb: CallbackQuery, state: FSMContext, app: App):
@@ -1667,18 +1700,6 @@ def admin_router() -> Router:
                   "budget": "💸 Сколько TON максимум может потерять <b>каждый</b> аккаунт за запуск "
                             f"фарма — комиссии и разница цен (сейчас: {now}). Например <code>60</code>."}[key]
         await ask_value(cb, state, f"all.{key}", prompt, "all")
-
-    @r.callback_query(F.data.in_({"all:fm:off", "all:ab:off"}))
-    async def all_stop(cb: CallbackQuery, state: FSMContext, app: App):
-        await cb.answer("⏳ Останавливаю…")
-        is_farm = cb.data == "all:fm:off"
-        accs = [a for a in app.all_accounts() if (a.farming if is_farm else a.running)]
-        await asyncio.gather(*((a.stop_farm() if is_farm else a.stop_autobid(cancel_orders=False))
-                               for a in accs), return_exceptions=True)
-        note = (f"⏹ Фарм остановлен на {len(accs)} акк." if is_farm else
-                f"⏹ Авто-перебив остановлен на {len(accs)} акк. Выставленные ордера остались; "
-                "снять их можно в «🤖 Авто-перебив» каждого аккаунта.")
-        await all_screen(cb, state, app, note)
 
     @r.callback_query(F.data.startswith("ab:i:"))
     async def ab_item_cb(cb: CallbackQuery, state: FSMContext, app: App):
@@ -1845,7 +1866,7 @@ def admin_router() -> Router:
             if accs and len(stopped) < len(accs):
                 note += " Работающие фармы подхватят это на следующей сделке."
             if stopped:
-                note += (f"\nНа {len(stopped)} акк. фарм остановлен — запусти «🎯 ▶ Фарм на всех», "
+                note += (f"\nНа {len(stopped)} акк. фарм остановлен — нажми «🎯 ▶ Запустить на остальных», "
                          "если хочешь добрать баллы.")
             return await all_screen(msg, state, app, note)
         if field.startswith("fm."):

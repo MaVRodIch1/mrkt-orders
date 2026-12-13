@@ -107,8 +107,11 @@ def save(cfg: dict):
 
 
 def reset_stats(cfg: dict):
-    """New run: counters from zero. Traded ids and held gifts are kept."""
+    """New run: counters from zero. Traded ids and held gifts are kept; the held gifts
+    are already paid for, so they count as spent — otherwise loss() would come out
+    negative by their price and the budget would stop guarding."""
     cfg["stats"] = _stats()
+    cfg["stats"]["spent"] = sum(int(h.get("cost") or 0) for h in cfg["held"].values())
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
