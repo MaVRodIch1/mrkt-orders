@@ -14,6 +14,7 @@ import html
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -22,12 +23,14 @@ import threading
 import time
 import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter,
+                                TelegramServerError)
 from aiogram.filters import Command, CommandStart, Filter, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -105,6 +108,11 @@ def where(e: BaseException) -> str:
     return f" [{Path(f.filename).name}:{f.lineno} {f.name}]"
 
 
+def backoff(fails: int) -> int:
+    """Seconds before the next try after this many failed passes in a row: 30, 60, … 300."""
+    return min(300, 15 * 2 ** min(fails, 5))
+
+
 def kb(*rows) -> InlineKeyboardMarkup:
     """kb([("text", "data"), ...], ...) -> inline keyboard."""
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -125,8 +133,7 @@ def save_account(path: Path, me):
     acc = load_accounts()
     name = " ".join(x for x in (me.first_name, me.last_name) if x) or "без имени"
     acc[path.name] = name + (f" (@{me.username})" if me.username else "") + f" · id {me.id}"
-    config.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    ACCOUNTS_FILE.write_text(json.dumps(acc, ensure_ascii=False, indent=2), encoding="utf-8")
+    config.atomic_write(ACCOUNTS_FILE, json.dumps(acc, ensure_ascii=False, indent=2))
 
 
 def known_ids(exclude: Path | None = None) -> dict[int, Path]:
@@ -279,27 +286,51 @@ class Account:
 
     # notifications (called from worker threads)
     def notify(self, text: str, kind: str):
-        mode = self.cfg.get("notify", "all")
-        if mode == "buys" and kind in ("move", "info"):
-            return
-        if mode == "off" and kind != "buy":
-            return
-        self.app._push(self.tag(text), kind)
+        try:
+            mode = self.cfg.get("notify", "all")
+            if mode == "buys" and kind in ("move", "info"):
+                return
+            if mode == "off" and kind != "buy":
+                return
+            self.app._push(self.tag(text), kind)
+        except Exception:
+            log.exception("notify")         # a message must never break a trade
 
     def farm_notify(self, text: str, kind: str):
         """"some": every 10th deal with a summary."""
-        mode = self.fcfg.get("notify", "some")
-        if kind == "buy" and mode != "all":
-            deals = self.fcfg["stats"]["deals"]
-            if mode == "off" or deals % 10:
+        try:
+            mode = self.fcfg.get("notify", "some")
+            if kind == "buy" and mode != "all":
+                deals = self.fcfg["stats"]["deals"]
+                if mode == "off" or deals % 10:
+                    return
+                text = f"{text}\n\n{farm.summary(self.fcfg)}"
+            elif kind in ("move", "info") and mode != "all":
                 return
-            text = f"{text}\n\n{farm.summary(self.fcfg)}"
-        elif kind in ("move", "info") and mode != "all":
-            return
-        elif kind == "report" and mode == "off":
-            return
-        # "status" (first pass, no deals for a while) always goes through
-        self.app._push(self.tag(text), kind)
+            elif kind == "report" and mode == "off":
+                return
+            # "status" (first pass, no deals for a while) always goes through
+            self.app._push(self.tag(text), kind)
+        except Exception:
+            log.exception("farm notify")
+
+    def trouble(self, what: str, e: BaseException, fails: int, told: float) -> float:
+        """A pass failed (no internet, @mrkt down, Telegram login failing, an odd answer).
+        Logged every time; the owners hear of it when it fails 3 times in a row, then every
+        30 min while it lasts. -> when they were last told."""
+        if isinstance(e, RuntimeError):
+            log.warning("%s %s: %s", what, self.short, e)
+            text = str(e)
+        else:
+            log.error("%s %s", what, self.short, exc_info=e)
+            text = f"{type(e).__name__}: {e}{where(e)}"
+        now = time.time()
+        if fails >= 3 and now - told >= 1800:
+            self.app._push(self.tag(f"⚠️ {what}: ошибка {fails} раз подряд — {text[:300]}\n"
+                                    f"Не останавливаюсь: пробую снова каждые {backoff(fails)} с. "
+                                    "Когда заработает — напишу."), "error")
+            return now
+        return told
 
     async def send(self, text: str, markup=None):
         await self.app.send_all(esc(self.tag("")) + text, markup)
@@ -314,43 +345,52 @@ class Account:
             return None
         if not autobid.has_work(self.cfg):
             return "Нет включённых позиций с некупленным количеством."
-        try:
-            await self.client()
-        except NoAccount:
+        if not self.path.exists():
             return "Сначала добавь торгующий аккаунт."
+        # Connecting happens in the loop: no internet right now (say, just after the server
+        # rebooted) only delays the first pass, it never leaves the auto-outbid off.
         self.stop_event = asyncio.Event()
         self.cfg["running"] = True
         autobid.save(self.cfg)
         self.task = asyncio.create_task(self._autobid_loop())
-        if resumed:
-            await self.send("🤖 Авто-перебив снова запущен после перезапуска бота.")
         return None
 
     async def _autobid_loop(self):
-        try:
-            cl = await self.client()
-            bot = await asyncio.to_thread(autobid.AutoBid, cl, self.cfg, self.notify,
-                                          lambda: self.app.own_order_ids(exclude=self))
-            while not self.stop_event.is_set():
-                try:
-                    await asyncio.to_thread(bot.tick)
-                except RuntimeError as e:
-                    self.notify(f"❌ {e}", "error")
-                if not autobid.has_work(self.cfg):
-                    self.cfg["running"] = False
-                    autobid.save(self.cfg)
-                    await self.send("🏁 Авто-перебив: всё куплено, остановлен.")
-                    return
-                try:
-                    await asyncio.wait_for(self.stop_event.wait(),
-                                           timeout=max(3, int(self.cfg.get("interval") or 15)))
-                except asyncio.TimeoutError:
-                    pass
-        except Exception as e:
-            log.exception("autobid loop")
-            self.cfg["running"] = False
-            autobid.save(self.cfg)
-            await self.send(f"❌ Авто-перебив остановлен из-за ошибки: {esc(e)}")
+        """Runs until stopped or everything is bought; errors are waited out (see trouble)."""
+        bot, fails, told = None, 0, 0.0
+        while not self.stop_event.is_set():
+            try:
+                cl = await self.client()
+                if bot is None:
+                    bot = await asyncio.to_thread(autobid.AutoBid, cl, self.cfg, self.notify,
+                                                  lambda: self.app.own_order_ids(exclude=self))
+                bot.cl = cl
+                await asyncio.to_thread(bot.tick)
+            except NoAccount:
+                self.cfg["running"] = False
+                autobid.save(self.cfg)
+                await self.send("❌ Авто-перебив остановлен: файла сессии этого аккаунта больше нет.")
+                return
+            except Exception as e:
+                fails += 1
+                told = self.trouble("🤖 Авто-перебив", e, fails, told)
+            else:
+                if told and autobid.has_work(self.cfg):
+                    self.app._push(self.tag("✅ Авто-перебив снова работает."), "status")
+                fails, told = 0, 0.0
+            if not autobid.has_work(self.cfg):
+                self.cfg["running"] = False
+                autobid.save(self.cfg)
+                await self.send("🏁 Авто-перебив: всё куплено, остановлен.")
+                return
+            try:
+                pause = backoff(fails) if fails else max(3, int(self.cfg.get("interval") or 15))
+            except Exception:
+                pause = 15
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=pause)
+            except asyncio.TimeoutError:
+                pass
 
     async def stop_autobid(self, cancel_orders: bool) -> int:
         """Stop after the current pass; optionally cancel the orders it placed."""
@@ -385,66 +425,61 @@ class Account:
     async def start_farm(self, resumed=False) -> str | None:
         if self.farming:
             return None
-        try:
-            await self.client()
-        except NoAccount:
+        if not self.path.exists():
             return "Сначала добавь торгующий аккаунт."
+        # Connecting happens in the loop: no internet right now (say, just after the server
+        # rebooted) only delays the first pass, it never leaves the farm off.
         self.fstop = asyncio.Event()
         if not resumed:
             farm.reset_stats(self.fcfg)
         self.fcfg["running"] = True
         farm.save(self.fcfg)
         self.ftask = asyncio.create_task(self._farm_loop())
-        if resumed:
-            await self.send("🎯 Фарм баллов снова запущен после перезапуска бота.")
         return None
 
     async def _farm_loop(self):
+        """Runs until the stop button or the end of farming (target, budget, event end —
+        after selling the gifts it holds). Anything else — no internet, @mrkt down, the
+        Telegram login failing, an odd answer — is waited out: tried again after 30 s,
+        1 min, … then every 5 min, with a message if it lasts (see trouble)."""
         cfg = self.fcfg
-        try:
-            cl = await self.client()
+        fm, fails, told = None, 0, 0.0
+        while not self.fstop.is_set():
             try:
-                fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify,
-                                             lambda: self.app.farm_skip(self),
-                                             lambda gid: self.app.claim_gift(self, gid))
+                cl = await self.client()
+                if fm is None:
+                    fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify,
+                                                 lambda: self.app.farm_skip(self),
+                                                 lambda gid: self.app.claim_gift(self, gid))
+                fm.cl = cl                  # a new client after a reconnect
+                await asyncio.to_thread(fm.tick)
             except farm.Done as e:
                 cfg["running"] = False
                 farm.save(cfg)
-                await self.send(esc(e), kb([("🎯 Фарм баллов", "fm")]))
+                await self.send(f"{esc(e)}\n\n{esc(farm.summary(cfg))}",
+                                kb([("🎯 Фарм баллов", "fm")]))
                 return
-            fails = 0
-            while not self.fstop.is_set():
-                try:
-                    await asyncio.to_thread(fm.tick)
-                except farm.Done as e:
-                    cfg["running"] = False
-                    farm.save(cfg)
-                    await self.send(f"{esc(e)}\n\n{esc(farm.summary(cfg))}",
-                                    kb([("🎯 Фарм баллов", "fm")]))
-                    return
-                except RuntimeError as e:
-                    self.farm_notify(f"❌ Фарм: {e}", "error")
-                except Exception as e:
-                    # Unexpected answer shape etc.: report where, retry, give up after 5 in a row.
-                    log.exception("farm tick")
-                    fails += 1
-                    if fails >= 5:
-                        raise
-                    self.farm_notify(f"⚠️ Фарм: {type(e).__name__}: {e}{where(e)} — пробую дальше",
-                                     "error")
-                else:
-                    fails = 0
+            except NoAccount:
+                cfg["running"] = False
                 farm.save(cfg)
-                try:
-                    await asyncio.wait_for(self.fstop.wait(), timeout=fm.pause())
-                except asyncio.TimeoutError:
-                    pass
-        except Exception as e:
-            log.exception("farm loop")
-            cfg["running"] = False
+                await self.send("❌ Фарм остановлен: файла сессии этого аккаунта больше нет.")
+                return
+            except Exception as e:
+                fails += 1
+                told = self.trouble("🎯 Фарм", e, fails, told)
+            else:
+                if told:
+                    self.app._push(self.tag("✅ Фарм снова работает."), "status")
+                fails, told = 0, 0.0
             farm.save(cfg)
-            await self.send(f"❌ Фарм остановлен из-за ошибки: {esc(type(e).__name__)}: "
-                            f"{esc(e)}{esc(where(e))}")
+            try:
+                pause = backoff(fails) if fails or fm is None else fm.pause()
+            except Exception:
+                pause = 30
+            try:
+                await asyncio.wait_for(self.fstop.wait(), timeout=pause)
+            except asyncio.TimeoutError:
+                pass
 
     async def stop_farm(self):
         self.fstop.set()
@@ -493,6 +528,8 @@ class App:
         self._nofcfg: dict | None = None
         self._claims: dict = {}             # gift id -> (account, time): who is buying it
         self._claim_lock = threading.Lock()
+        self._sent_lock = threading.Lock()  # _push runs in every account's thread
+        self._tasks: set = set()
         self.sync_accounts()
 
     # owners
@@ -585,15 +622,51 @@ class App:
         """Every 2 min: ids of all orders of each connected account, so that farms of the
         other accounts never sell into them (also orders placed by hand)."""
         while True:
-            for a in list(self.accounts.values()):
-                if a.cl is None or len(self.accounts) < 2:
-                    continue
-                try:
-                    a.order_ids = {o.get("id") for o in await a.call("my_orders", 100) or []
-                                   if isinstance(o, dict) and o.get("id")}
-                except Exception as e:
-                    log.warning("my_orders for %s: %s", a.short, e)
+            try:
+                for a in list(self.accounts.values()):
+                    if a.cl is None or len(self.accounts) < 2:
+                        continue
+                    try:
+                        a.order_ids = {o.get("id") for o in await a.call("my_orders", 100) or []
+                                       if isinstance(o, dict) and o.get("id")}
+                    except Exception as e:
+                        log.warning("my_orders for %s: %s", a.short, e)
+            except Exception:
+                log.exception("watch_orders")
             await asyncio.sleep(120)
+
+    async def supervise(self):
+        while True:
+            await asyncio.sleep(300)
+            await self.check_tasks()
+
+    async def check_tasks(self):
+        """Safety net, every 5 min: a farm or auto-outbid that is on (its file says running)
+        but whose task is gone without the stop button or a finish is started again."""
+        try:
+            for a in list(self.accounts.values()):
+                if a.fcfg.get("running") and not a.farming and not a.fstop.is_set():
+                    log.error("farm of %s was not running, starting it again", a.short)
+                    if await a.start_farm(resumed=True):
+                        a.fcfg["running"] = False
+                        farm.save(a.fcfg)
+                    else:
+                        self._push(a.tag("🔄 Фарм неожиданно остановился — запустил снова."),
+                                   "status")
+                if a.cfg.get("running") and not a.running and not a.stop_event.is_set():
+                    log.error("autobid of %s was not running, starting it again", a.short)
+                    if await a.start_autobid(resumed=True):
+                        a.cfg["running"] = False
+                        autobid.save(a.cfg)
+        except Exception:
+            log.exception("supervise")
+
+    def spawn(self, coro):
+        """A background task that is kept until it ends (the loop holds only weak refs)."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     # the selected account's state, for the screens
     @property
@@ -681,21 +754,56 @@ class App:
 
     # messages to owners
     async def send_all(self, text: str, markup=None):
+        if len(text) > 4000:                # Telegram's limit is 4096
+            text = text[:4000] + "…"
         for uid in self.admins():
+            await self._send(uid, text, markup)
+
+    async def _send(self, uid: int, text: str, markup=None):
+        """Telegram's flood limit: wait as long as it says and send again; a network hiccup:
+        a few more tries. A message is not lost because many were sent at once."""
+        for attempt in range(5):
             try:
                 await self.bot.send_message(uid, text, reply_markup=markup)
+                return
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(min(float(e.retry_after), 60) + 1)
+            except (TelegramNetworkError, TelegramServerError) as e:
+                log.warning("send to %s: %s", uid, e)
+                await asyncio.sleep(5 * (attempt + 1))
+            except TelegramBadRequest as e:
+                if "entit" in str(e).lower() or "parse" in str(e).lower():
+                    # broken markup (say, a long text cut short): send it as plain text
+                    try:
+                        await self.bot.send_message(uid, html.unescape(re.sub(r"<[^>]+>", "", text)),
+                                                    reply_markup=markup, parse_mode=None)
+                        return
+                    except Exception as e2:
+                        e = e2
+                log.warning("send to %s failed: %s", uid, e)
+                return
             except Exception as e:
                 log.warning("send to %s failed: %s", uid, e)
+                return
 
     def _push(self, text: str, kind: str):
-        if kind == "error":
-            # The same error every 15 s (e.g. no balance) — at most once per 10 min.
-            now = time.time()
-            if now - self._sent.get(text, 0) < 600:
+        """From any thread. Errors: the same one (numbers aside) at most once per 10 min."""
+        try:
+            if kind == "error":
+                key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", text)[:300]
+                now = time.time()
+                with self._sent_lock:
+                    if now - self._sent.get(key, 0) < 600:
+                        return
+                    self._sent[key] = now
+                    if len(self._sent) > 300:
+                        self._sent = {k: t for k, t in self._sent.items() if now - t < 600}
+            loop = self.loop
+            if loop is None or loop.is_closed():
                 return
-            self._sent[text] = now
-        if self.loop:
-            asyncio.run_coroutine_threadsafe(self.send_all(esc(text)), self.loop)
+            asyncio.run_coroutine_threadsafe(self.send_all(esc(text)), loop)
+        except Exception:
+            log.exception("push")
 
 
 # ── screens ──────────────────────────────────────────────────────────────────
@@ -1834,6 +1942,9 @@ def admin_router() -> Router:
         key = parts[1] if len(parts) > 1 else ""
         try:
             val = float(raw)
+            # "nan" / "inf" / 1e400 parse as floats too, and would break every later pass
+            if not math.isfinite(val) or val > 1_000_000:
+                raise ValueError
             if val < 0 or (val == 0 and key not in ("start", "hold_min")):
                 raise ValueError
         except ValueError:
@@ -2258,14 +2369,22 @@ async def _main():
         return
     app = App(bot)
     app.loop = asyncio.get_running_loop()
+    # Every account's farm and auto-outbid passes run in threads: room for all of them and
+    # for the buttons (the default pool can be as small as 5 on a 1-CPU server).
+    app.loop.set_default_executor(ThreadPoolExecutor(max_workers=64, thread_name_prefix="mrkt"))
     watcher = asyncio.create_task(app.watch_orders())
+    supervisor = asyncio.create_task(app.supervise())
     dp = Dispatcher(storage=MemoryStorage())
     dp["app"] = app
     dp.include_router(guest_router())
     dp.include_router(admin_router())
     dp.errors.register(on_error)
-    await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
-                               BotCommand(command="stop", description="⏹ Остановить фарм на всех аккаунтах")])
+    try:
+        await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
+                                   BotCommand(command="stop",
+                                              description="⏹ Остановить фарм на всех аккаунтах")])
+    except Exception as e:
+        log.warning("set_my_commands: %s", e)    # only the chat's Menu list: not worth stopping
 
     print(f"\n✅ Бот @{me.username} запущен: https://t.me/{me.username}")
     if not app.admins():
@@ -2277,18 +2396,35 @@ async def _main():
     if len(accs) > 1:
         print(f"Аккаунтов: {len(accs)} — каждый работает сам по себе.")
 
-    async def resume(a: Account):
-        if a.cfg.get("running") and await a.start_autobid(resumed=True):
-            a.cfg["running"] = False
-            autobid.save(a.cfg)
-        if a.fcfg.get("running") and await a.start_farm(resumed=True):
-            a.fcfg["running"] = False
-            farm.save(a.fcfg)
-    await asyncio.gather(*(resume(a) for a in accs), return_exceptions=True)
+    farms, bids = [], []
+    for a in accs:          # starting does not connect: a network outage cannot block it
+        try:
+            if a.cfg.get("running"):
+                if await a.start_autobid(resumed=True):
+                    a.cfg["running"] = False
+                    autobid.save(a.cfg)
+                else:
+                    bids.append(a.short)
+            if a.fcfg.get("running"):
+                if await a.start_farm(resumed=True):
+                    a.fcfg["running"] = False
+                    farm.save(a.fcfg)
+                else:
+                    farms.append(a.short)
+        except Exception:
+            log.exception("resume %s", a.short)
+    if farms or bids:
+        lines = ["🔄 Бот перезапустился и сам продолжил работу:"]
+        if farms:
+            lines.append(f"🎯 Фарм: {', '.join(farms)}")
+        if bids:
+            lines.append(f"🤖 Авто-перебив: {', '.join(bids)}")
+        app.spawn(app.send_all(esc("\n".join(lines))))
     try:
         await dp.start_polling(bot, handle_signals=False)
     finally:
         watcher.cancel()
+        supervisor.cancel()
         for a in app.accounts.values():
             if a.running:
                 a.stop_event.set()
@@ -2301,8 +2437,35 @@ async def _main():
         await bot.session.close()
 
 
+def single_instance():
+    """A second copy of the bot (say, ./start.sh typed by hand while the server's service is
+    running) would farm the same accounts twice. -> the locked file (keep it open while
+    the bot runs), or None when another copy holds it."""
+    try:
+        f = open(config.ROOT / ".bot.lock", "a+")
+    except OSError:
+        return True                         # cannot tell: run anyway
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def run():
     from .wizard import ensure_bot_ready
+    lock = single_instance()
+    if lock is None:
+        print("⚠️ Бот уже запущен (на сервере — службой mrkt-bot). Второй раз не запускаю, "
+              "иначе фарм шёл бы дважды на тех же аккаунтах.\n"
+              "Состояние: systemctl status mrkt-bot   Перезапуск: systemctl restart mrkt-bot")
+        return
     try:
         ensure_bot_ready()
         asyncio.run(_main())

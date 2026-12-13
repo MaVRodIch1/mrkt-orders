@@ -52,7 +52,20 @@ def connect(session, api_id, api_hash, proxy=None) -> MrktClient:
     session = config.resolve_session(session)
 
     def fresh():
-        return asyncio.run(mrkt_init_data(session, int(api_id), str(api_hash), proxy))
+        # Bounded: a hung Telegram connection must not freeze the account's farm forever.
+        async def get():
+            return await asyncio.wait_for(
+                mrkt_init_data(session, int(api_id), str(api_hash), proxy), 120)
+        try:
+            return asyncio.run(get())
+        except RuntimeError:
+            raise
+        except (TimeoutError, asyncio.TimeoutError) as e:
+            raise RuntimeError("не удалось получить вход в @mrkt: Telegram не ответил "
+                               "за 2 минуты") from e
+        except Exception as e:
+            raise RuntimeError(f"не удалось получить вход в @mrkt через Telegram: "
+                               f"{type(e).__name__}: {e}") from e
 
     cl = MrktClient(*fresh(), proxy)
     cl.refresh = fresh

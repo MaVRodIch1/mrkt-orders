@@ -123,7 +123,7 @@ class MrktClient:
         while True:
             try:
                 r = self.s.request(method, BASE + path, timeout=30, proxies=self.proxies, **kw)
-            except requests.RequestException as e:
+            except Exception as e:      # network, proxy, TLS: every failure is a RuntimeError
                 # A write that timed out may still have gone through: never resend it
                 # unless the connection was not even made.
                 resend = safe or isinstance(e, (requests.ConnectTimeout, requests.exceptions.ProxyError))
@@ -133,12 +133,29 @@ class MrktClient:
                 attempt += 1
                 continue
             if r.ok:
-                return r.json() if r.text else {}
+                if not r.text:
+                    return {}
+                try:
+                    return r.json()
+                except ValueError as e:
+                    # e.g. an HTML page from a proxy or during maintenance
+                    if safe and attempt < len(self.RETRY_PAUSES):
+                        time.sleep(self.RETRY_PAUSES[attempt])
+                        attempt += 1
+                        continue
+                    raise RuntimeError(f"{method} {path} {r.status_code}: не JSON: "
+                                       f"{r.text[:200]}") from e
             # Expired token: the request was rejected before doing anything, so
             # log in again and repeat it once (safe for create too).
             if r.status_code == 401 and self.refresh and path != "/auth" and not refreshed:
                 refreshed = True
-                self.init_data, self.photo = self.refresh()
+                try:
+                    self.init_data, self.photo = self.refresh()
+                except RuntimeError:
+                    raise
+                except Exception as e:
+                    raise RuntimeError(f"не удалось заново войти в @mrkt через Telegram: "
+                                       f"{type(e).__name__}: {e}") from e
                 self.auth()
                 continue
             # Only reads are retried: a repeated create could place two orders.

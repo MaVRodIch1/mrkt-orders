@@ -15,3 +15,7 @@ autobid.json
 farm.json
 accounts/
 *.json.bak
+
+# служебные файлы бота
+.bot.lock
+.*.tmp

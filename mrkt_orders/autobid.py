@@ -48,11 +48,9 @@ def load(file=None) -> dict:
     return out
 
 
-def save(cfg: dict):
-    file = Path(cfg.get("_file") or FILE)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    data = {k: v for k, v in cfg.items() if k != "_file"}
-    file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+def save(cfg: dict) -> str | None:
+    """Never raises; -> None or what went wrong (the old file stays whole)."""
+    return config.save_state(Path(cfg.get("_file") or FILE), cfg)
 
 
 def new_item(collection, model=None, backdrop=None, symbol=None, qty=1, max_price=None,
