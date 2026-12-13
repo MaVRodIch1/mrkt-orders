@@ -244,6 +244,18 @@ def held_text(cfg: dict, limit: int = 10) -> str:
     return "\n".join(lines[:limit]) + more
 
 
+def no_money_text(bal: int, raw: dict) -> str:
+    fields = ", ".join(f"{k} {from_nano(v):g}" for k, v in raw.items()
+                       if isinstance(v, (int, float)) and not isinstance(v, bool))
+    return (f"🏁 @mrkt говорит, что свободных TON на балансе этого аккаунта {from_nano(bal):.3f} — "
+            "на покупку подарка не хватает, фарм остановлен.\n"
+            f"Ответ @mrkt: {fields or 'пусто'}.\n\n"
+            "Учитываются только TON на балансе внутри @mrkt этого аккаунта (в мини-приложении: "
+            "Профиль → баланс). TON в кошельке (Telegram Wallet, Tonkeeper) не считаются — внеси их "
+            "в @mrkt кнопкой пополнения. TON, занятые в выставленных ордерах, тоже не свободны. "
+            "После пополнения запусти фарм снова.")
+
+
 def settings_text(cfg: dict) -> str:
     cols = ", ".join(cfg["collections"]) if cfg["collections"] else "все"
     return (f"🎯 Цель: {cfg['target']} баллов\n"
@@ -554,9 +566,10 @@ class Farm:
             return "жду продажи непроданных подарков"
 
         try:
-            bal = int(as_dict(self.cl.balance()).get("hard") or 0)
+            raw = as_dict(self.cl.balance())
+            bal = int(raw.get("hard") or 0)
         except RuntimeError:
-            bal = None
+            raw, bal = {}, None
         deals = best = self.candidates()
         max_loss = to_nano(cfg["max_loss"])
         left = to_nano(cfg["budget"]) - loss(cfg)
@@ -570,7 +583,7 @@ class Farm:
         if not deals:
             self.after_pass(False, best, bal)
             if bal is not None and bal < to_nano(0.1):
-                raise Done("🏁 На балансе почти нет TON — пополни и запусти снова.")
+                raise Done(no_money_text(bal, raw))
             return "нет выгодных сделок, жду"
 
         # Two of our accounts must not go for the same gift at once.
