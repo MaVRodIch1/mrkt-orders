@@ -248,6 +248,7 @@ class Account:
         self.fcfg = load_state(farm, path, "farm", app.farm_template())
         self.ftask: asyncio.Task | None = None
         self.fstop = asyncio.Event()
+        self.order_ids: set = set()     # all our orders on @mrkt, refreshed in the background
 
     @property
     def label(self) -> str:
@@ -403,7 +404,9 @@ class Account:
         try:
             cl = await self.client()
             try:
-                fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify)
+                fm = await asyncio.to_thread(farm.Farm, cl, cfg, self.farm_notify,
+                                             lambda: self.app.farm_skip(self),
+                                             lambda gid: self.app.claim_gift(self, gid))
             except farm.Done as e:
                 cfg["running"] = False
                 farm.save(cfg)
@@ -488,6 +491,8 @@ class App:
         self._sent: dict = {}
         self._nocfg: dict | None = None
         self._nofcfg: dict | None = None
+        self._claims: dict = {}             # gift id -> (account, time): who is buying it
+        self._claim_lock = threading.Lock()
         self.sync_accounts()
 
     # owners
@@ -553,6 +558,42 @@ class App:
                 if it.get("current"):
                     ids.add(it["current"])
         return ids
+
+    # our accounts never trade with each other
+    def farm_skip(self, acc: Account) -> dict:
+        """Gifts and orders of our other accounts (called from farm threads)."""
+        gifts, orders = set(), self.own_order_ids(exclude=acc)
+        for a in list(self.accounts.values()):
+            if a is not acc:
+                gifts.update(list(a.fcfg["held"]))
+                orders.update(a.order_ids)
+        return {"gifts": gifts, "orders": orders}
+
+    def claim_gift(self, acc: Account, gid) -> bool:
+        """True if acc may buy this gift: no other account of ours took it in the last 2 min."""
+        now = time.time()
+        with self._claim_lock:
+            for k in [k for k, (_, t) in self._claims.items() if now - t > 120]:
+                del self._claims[k]
+            who = self._claims.get(gid)
+            if who and who[0] != acc.path.name:
+                return False
+            self._claims[gid] = (acc.path.name, now)
+            return True
+
+    async def watch_orders(self):
+        """Every 2 min: ids of all orders of each connected account, so that farms of the
+        other accounts never sell into them (also orders placed by hand)."""
+        while True:
+            for a in list(self.accounts.values()):
+                if a.cl is None or len(self.accounts) < 2:
+                    continue
+                try:
+                    a.order_ids = {o.get("id") for o in await a.call("my_orders", 100) or []
+                                   if isinstance(o, dict) and o.get("id")}
+                except Exception as e:
+                    log.warning("my_orders for %s: %s", a.short, e)
+            await asyncio.sleep(120)
 
     # the selected account's state, for the screens
     @property
@@ -2166,6 +2207,7 @@ async def _main():
         return
     app = App(bot)
     app.loop = asyncio.get_running_loop()
+    watcher = asyncio.create_task(app.watch_orders())
     dp = Dispatcher(storage=MemoryStorage())
     dp["app"] = app
     dp.include_router(guest_router())
@@ -2194,6 +2236,7 @@ async def _main():
     try:
         await dp.start_polling(bot, handle_signals=False)
     finally:
+        watcher.cancel()
         for a in app.accounts.values():
             if a.running:
                 a.stop_event.set()

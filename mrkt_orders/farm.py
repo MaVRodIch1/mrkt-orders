@@ -173,9 +173,9 @@ def norm_fee(v) -> float | None:
     return v / 10000
 
 
-def accepts(order: dict, g: dict) -> bool:
-    """Would this buy order take this gift?"""
-    if order.get("isMine"):
+def accepts(order: dict, g: dict, skip=frozenset()) -> bool:
+    """Would this buy order take this gift? skip: order ids of our other accounts."""
+    if order.get("isMine") or order.get("id") in skip:
         return False
     if not MrktClient.is_active(order):
         return False
@@ -189,10 +189,10 @@ def accepts(order: dict, g: dict) -> bool:
     return True
 
 
-def best_order(book: list, g: dict) -> dict | None:
+def best_order(book: list, g: dict, skip=frozenset()) -> dict | None:
     best = None
     for o in book:
-        if accepts(o, g) and (best is None or
+        if accepts(o, g, skip) and (best is None or
                               int(o["priceMaxNanoTONs"]) > int(best["priceMaxNanoTONs"])):
             best = o
     return best
@@ -241,10 +241,16 @@ class Done(Exception):
 
 
 class Farm:
-    def __init__(self, cl, cfg: dict, notify=None):
+    """others() -> {"gifts": ids, "orders": ids} of our other accounts: never trade with
+    them. claim(gift_id) -> False if another of our accounts is buying that gift."""
+
+    def __init__(self, cl, cfg: dict, notify=None, others=None, claim=None):
         self.cl = cl
         self.cfg = cfg
         self.notify = notify or (lambda text, kind: print(text))
+        self.others = others or (lambda: {"gifts": set(), "orders": set()})
+        self.claim = claim or (lambda gid: True)
+        self.skip_orders: set = set()
         self.fee = 0.02
         self.min_sale = None
         self._books: dict = {}
@@ -336,7 +342,9 @@ class Farm:
         """(cost, gift, order) for the cheapest listings, best deal first."""
         cfg = self.cfg
         max_price = to_nano(cfg["max_price"])
-        traded = set(cfg["traded"]) | set(cfg["held"])
+        other = self.others()
+        self.skip_orders = set(other.get("orders") or ())
+        traded = set(cfg["traded"]) | set(cfg["held"]) | set(other.get("gifts") or ())
         gifts, cursor = [], ""
         for _ in range(SCAN_PAGES):
             batch, cursor = as_list(self.cl.saling(
@@ -358,7 +366,7 @@ class Farm:
                 if books >= MAX_BOOKS:
                     continue
                 books += 1
-            o = best_order(self.book(c), g)
+            o = best_order(self.book(c), g, self.skip_orders)
             if o:
                 out.append((int(g["salePrice"]) - self.proceeds(o), g, o))
         out.sort(key=lambda x: (x[0], int(x[1]["salePrice"])))
@@ -386,6 +394,7 @@ class Farm:
 
     def handle_held(self):
         cfg = self.cfg
+        self.skip_orders = set(self.others().get("orders") or ())
         for gid, h in list(cfg["held"].items()):
             if h.get("listed"):
                 try:
@@ -404,7 +413,7 @@ class Farm:
             g = h.get("gift") or {}
             self._books.pop(g.get("collectionName"), None)   # fresh prices after the wait
             try:
-                o = best_order(self.book(g.get("collectionName")), g)
+                o = best_order(self.book(g.get("collectionName")), g, self.skip_orders)
             except RuntimeError:
                 o = None
             if o and int(h["cost"]) - self.proceeds(o) <= to_nano(cfg["max_loss"]):
@@ -529,7 +538,12 @@ class Farm:
                 raise Done("🏁 На балансе почти нет TON — пополни и запусти снова.")
             return "нет выгодных сделок, жду"
 
-        cost, g, o = deals[0]
+        # Two of our accounts must not go for the same gift at once.
+        pick = next((d for d in deals if self.claim(d[1]["id"])), None)
+        if pick is None:
+            self.after_pass(False, best, bal)
+            return "подходящие подарки берут другие наши аккаунты, жду"
+        cost, g, o = pick
         gid, price = g["id"], int(g["salePrice"])
         try:
             self.cl.buy_gift(gid, price)
