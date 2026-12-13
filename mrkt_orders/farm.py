@@ -230,7 +230,10 @@ def held_text(cfg: dict, limit: int = 10) -> str:
         if h.get("listed"):
             why = f"выставлен за {from_nano(int(h['listed'])):g} TON, жду покупателя"
         elif float(h.get("ready_at") or 0) > now:
-            why = f"@mrkt разрешит продать через {int(float(h['ready_at']) - now) + 1} с"
+            since = now - float(h.get("cooldown_since") or now)
+            why = (f"@mrkt не даёт продать уже {int(since // 60)} мин, пробую снова через "
+                   f"{int(float(h['ready_at']) - now) + 1} с" if since >= 120 else
+                   f"@mrkt разрешит продать через {int(float(h['ready_at']) - now) + 1} с")
         elif h.get("last_error"):
             why = f"попыток {h.get('tries') or 0}: {h['last_error'][:80]}"
         elif h.get("tries"):
@@ -288,6 +291,7 @@ class Farm:
         self.others = others or (lambda: {"gifts": set(), "orders": set()})
         self.claim = claim or (lambda gid: True)
         self.skip_orders: set = set()
+        self.ghosts: list = []
         self.fee = 0.02
         self.min_sale = None
         self._books: dict = {}
@@ -429,9 +433,50 @@ class Farm:
         self.cfg["held"].pop(gid, None)
         return True
 
+    def owns(self, gid) -> bool | None:
+        """Is the gift ours now? True / False as @mrkt says, None if it cannot tell.
+        «No» is asked twice: right after a purchase the answer may lag."""
+        mine = None
+        for attempt in range(2):
+            try:
+                mine = as_dict(self.cl.gift(gid)).get("isMine")
+            except RuntimeError:
+                return None
+            if mine is not False:
+                break
+            if attempt == 0:
+                time.sleep(2)
+        return mine if isinstance(mine, bool) else None
+
+    def drop_if_not_ours(self, gid, h) -> bool:
+        """A gift we "bought" that is not ours: @mrkt said OK to the purchase but someone
+        else got it. Forget it and undo the deal. Asked at most once a minute per gift."""
+        if time.time() - float(h.get("owned_at") or 0) < 60:
+            return False
+        h["owned_at"] = time.time()
+        if self.owns(gid) is not False:
+            return False
+        st = self.cfg["stats"]
+        self.cfg["held"].pop(gid, None)
+        st["spent"] = int(st["spent"]) - int(h.get("cost") or 0)
+        st["deals"] = max(0, int(st["deals"]) - 1)
+        self.ghosts.append(h.get("title") or str(gid))
+        return True
+
     def handle_held(self):
         cfg = self.cfg
         self.skip_orders = set(self.others().get("orders") or ())
+        self.ghosts = []
+        self._handle_held()
+        if self.ghosts:
+            self.notify(f"👻 Убрал из непроданных {len(self.ghosts)} подарк(ов), которых у аккаунта "
+                        "на самом деле нет: @mrkt ответил на покупку «ок», но подарок забрал "
+                        "кто-то другой. Деньги за них не списаны, сделки не засчитаны:\n"
+                        + "\n".join(f"• {t}" for t in self.ghosts[:10]), "status")
+        save(cfg)
+
+    def _handle_held(self):
+        cfg = self.cfg
         for gid, h in list(cfg["held"].items()):
             if h.get("listed"):
                 try:
@@ -445,6 +490,8 @@ class Farm:
                     self.notify(f"💰 Продан выставленный {h.get('title', gid)} "
                                 f"за {from_nano(h['listed']):g} TON", "buy")
                 continue
+            if h.get("last_error") and self.drop_if_not_ours(gid, h):
+                continue                     # never was ours
             if time.time() < float(h.get("ready_at") or 0):
                 continue                     # sale cooldown after buying
             g = h.get("gift") or {}
@@ -613,6 +660,11 @@ class Farm:
 
         title = gift_title(g)
         cfg["traded"].append(gid)
+        if self.owns(gid) is False:
+            # @mrkt said OK, but the gift went to someone else (many bots race for these)
+            save(cfg)
+            self.after_pass(False, best, bal)
+            return f"не купил {title}: его забрал кто-то другой"
         st["spent"] += price
         st["deals"] += 1
         if st.get("points") is not None:
