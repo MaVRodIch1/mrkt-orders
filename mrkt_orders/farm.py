@@ -19,6 +19,7 @@ account are never bought again: a repeat deal with the same gift gives no point.
 State lives in farm.json next to the project.
 """
 import json
+import math
 import random
 import time
 from datetime import datetime, timezone
@@ -50,6 +51,9 @@ DEFAULTS = {
     "notify": "some",       # all | some (every 10th deal) | off
 }
 LIST_AFTER = 10
+IDLE_FIRST = 300        # no deals for 5 min -> say why
+IDLE_REPEAT = 900       # ...and again every 15 min while it lasts
+REPORT_EVERY = 3600     # progress report every hour
 SCAN_PAGES = 2          # 2 × 20 cheapest listings per pass
 MAX_BOOKS = 6           # order books fetched per pass (one per collection)
 
@@ -220,6 +224,12 @@ class Farm:
         self.fee = 0.02
         self.min_sale = None
         self._books: dict = {}
+        self.scan = {"gifts": 0, "matched": 0}
+        self.first_pass = True
+        self.idle_since = None
+        self.idle_sent = 0.0
+        self.report_at = time.time()
+        self.report_deals = int(cfg["stats"].get("deals") or 0)
         try:
             me = as_dict(cl.me())
             fee = norm_fee(me.get("salesFee"))
@@ -314,6 +324,7 @@ class Farm:
         gifts = [g for g in gifts if g.get("id") and g.get("salePrice")
                  and not g.get("isMine") and g["id"] not in traded
                  and int(g["salePrice"]) <= max_price]
+        self.scan = {"gifts": len(gifts), "matched": 0}
         out, books = [], 0
         for g in gifts:
             c = g.get("collectionName")
@@ -325,6 +336,7 @@ class Farm:
             if o:
                 out.append((int(g["salePrice"]) - self.proceeds(o), g, o))
         out.sort(key=lambda x: (x[0], int(x[1]["salePrice"])))
+        self.scan["matched"] = len(out)
         return out
 
     # selling what we hold
@@ -382,6 +394,66 @@ class Farm:
 
     # one pass
 
+    # status messages
+
+    @staticmethod
+    def deal_text(d) -> str:
+        cost, g, o = d
+        return (f"{gift_title(g)}: витрина {from_nano(g['salePrice']):g} → ордер "
+                f"{from_nano(o['priceMaxNanoTONs']):g} = "
+                + (f"−{from_nano(cost):.3f} TON" if cost >= 0 else f"+{from_nano(-cost):.3f} TON прибыль"))
+
+    def why_idle(self, best: list, bal) -> str:
+        """Why no deal was made, from the pass's full candidate list (best first)."""
+        cfg = self.cfg
+        if not self.scan["gifts"]:
+            return (f"На витрине нет подарков дешевле {cfg['max_price']:g} TON в выбранных "
+                    "коллекциях. Подними «🏷 Макс. цена» или поменяй коллекции.")
+        if not best:
+            return (f"Самых дешёвых подарков просмотрено: {self.scan['gifts']}, но ни под один нет "
+                    "подходящего чужого ордера. Жду, пока появятся ордера.")
+        top = best[0]
+        if top[0] > to_nano(cfg["max_loss"]):
+            return (f"Самая дешёвая сделка сейчас:\n{self.deal_text(top)}\n"
+                    f"Это дороже лимита {cfg['max_loss']:g} TON на сделку. Чтобы она прошла, "
+                    f"подними «📉 Потеря/сделка» до {math.ceil(from_nano(top[0]) * 100 - 1e-6) / 100:.2f}.")
+        if bal is not None and int(top[1]["salePrice"]) > bal:
+            return (f"Самая выгодная сделка:\n{self.deal_text(top)}\n"
+                    f"Но на балансе только {from_nano(bal):.2f} TON — пополни @mrkt.")
+        return f"Лучшая сделка сейчас:\n{self.deal_text(top)}"
+
+    def after_pass(self, dealt: bool, best: list, bal):
+        """First-pass overview, idle warnings, hourly report."""
+        cfg, st, now = self.cfg, self.cfg["stats"], time.time()
+        if self.first_pass:
+            self.first_pass = False
+            lines = [f"🔎 Первый проход. Подарков на витрине просмотрено: {self.scan['gifts']}, "
+                     f"из них с подходящим ордером: {self.scan['matched']}."]
+            if best:
+                lines.append("Самые дешёвые сделки:")
+                lines += [f"{n}. {self.deal_text(d)}" for n, d in enumerate(best[:3], 1)]
+            if not dealt:
+                lines.append("")
+                lines.append(self.why_idle(best, bal))
+            fee = f"Комиссия @mrkt: {self.fee * 100:g} %. "
+            lines.append(f"\n{fee}Лимит потери на сделке: {cfg['max_loss']:g} TON.")
+            self.notify("\n".join(lines), "status")
+        if dealt:
+            if self.idle_sent:
+                self.notify("✅ Сделки снова идут.", "status")
+            self.idle_since, self.idle_sent = None, 0.0
+        else:
+            self.idle_since = self.idle_since or now
+            quiet = now - self.idle_since
+            if quiet >= IDLE_FIRST and now - self.idle_sent >= IDLE_REPEAT:
+                self.idle_sent = now
+                self.notify(f"⏳ {int(quiet // 60)} мин без сделок.\n{self.why_idle(best, bal)}",
+                            "status")
+        if now - self.report_at >= REPORT_EVERY:
+            done = int(st["deals"]) - self.report_deals
+            self.report_at, self.report_deals = now, int(st["deals"])
+            self.notify(f"📊 Сделок за последний час: {done}\n{summary(cfg)}", "report")
+
     def tick(self) -> str:
         """One pass: points check, held gifts, then at most one new deal.
         Raises Done when farming should stop."""
@@ -398,16 +470,18 @@ class Farm:
             bal = int(as_dict(self.cl.balance()).get("hard") or 0)
         except RuntimeError:
             bal = None
-        deals = self.candidates()
+        deals = best = self.candidates()
         max_loss = to_nano(cfg["max_loss"])
         left = to_nano(cfg["budget"]) - loss(cfg)
         deals = [d for d in deals if d[0] <= max_loss]
         if deals and all(d[0] > left for d in deals):
+            self.after_pass(False, best, bal)
             raise Done(f"🏁 Бюджет на потери почти исчерпан: осталось {from_nano(left):.3f} TON, "
                        f"а самая дешёвая сделка стоит {from_nano(deals[0][0]):.3f}.")
         deals = [d for d in deals if d[0] <= left
                  and (bal is None or int(d[1]["salePrice"]) <= bal)]
         if not deals:
+            self.after_pass(False, best, bal)
             if bal is not None and bal < to_nano(0.1):
                 raise Done("🏁 На балансе почти нет TON — пополни и запусти снова.")
             return "нет выгодных сделок, жду"
@@ -429,6 +503,7 @@ class Farm:
                 bought = False
             if not bought:
                 # sold to someone else / price changed: try another one next pass
+                self.after_pass(False, best, bal)
                 return f"не купил {gift_title(g)}: {text[:120]}"
 
         title = gift_title(g)
@@ -445,12 +520,13 @@ class Farm:
         if self.sell(gid, h, o):
             self.notify(f"🛒 {title}: купил {from_nano(price):g} → продал в ордер "
                         f"{from_nano(o['priceMaxNanoTONs']):g} TON "
-                        f"(−{from_nano(cost):.3f}). Баллы ≈ {st['points'] if st.get('points') is not None else '?'}",
+                        f"({'−' if cost >= 0 else '+'}{from_nano(abs(cost)):.3f}). Баллы ≈ {st['points'] if st.get('points') is not None else '?'}",
                         "buy")
         else:
             self.notify(f"🛒 {title}: купил за {from_nano(price):g} TON, ордер уже ушёл — "
                         f"продам позже. ({h.get('last_error', '')[:120]})", "buy")
         save(cfg)
+        self.after_pass(True, best, bal)
         return "сделка"
 
     def pause(self) -> float:

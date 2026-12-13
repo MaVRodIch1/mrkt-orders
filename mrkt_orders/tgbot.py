@@ -257,6 +257,9 @@ class App:
             text = f"{text}\n\n{farm.summary(self.fcfg)}"
         elif kind in ("move", "info") and mode != "all":
             return
+        elif kind == "report" and mode == "off":
+            return
+        # "status" (first pass, no deals for a while) always goes through
         self._push(text, kind)
 
     def _push(self, text: str, kind: str):
