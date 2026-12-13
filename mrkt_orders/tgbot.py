@@ -5,9 +5,12 @@ Only owners (ADMIN_IDS in .env) can use it. The first owner claims the bot with 
 one-time PIN printed in the console. The trading account is added from the bot:
 phone number -> login code on an inline keypad (a code sent as a chat message is
 burnt by Telegram) -> 2FA password, or by uploading a Telethon .session file.
+Several accounts can be added at once: a list of phone numbers (logged in one after
+another) or several .session files / a .zip archive of them.
 """
 import asyncio
 import html
+import io
 import json
 import logging
 import os
@@ -16,13 +19,14 @@ import secrets
 import threading
 import time
 import traceback
+import zipfile
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandStart, Filter
+from aiogram.filters import CommandStart, Filter, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -38,6 +42,9 @@ from .tg import _client, session_user
 log = logging.getLogger("mrkt_orders.bot")
 ACCOUNTS_FILE = config.SESSIONS_DIR / "accounts.json"
 PER_PAGE = 24
+SESSION_MAX = 5_000_000     # one .session file
+ZIP_MAX = 20_000_000        # Bot API download limit
+ZIP_FILES_MAX = 100
 
 
 class NoAccount(Exception):
@@ -50,7 +57,7 @@ class St(StatesGroup):
     phone = State()       # login: phone number
     code = State()        # login: keypad
     password = State()    # login: 2FA password
-    upload = State()      # waiting for a .session file
+    upload = State()      # waiting for .session files / .zip
 
 
 class Locked:
@@ -119,6 +126,53 @@ def save_account(path: Path, me):
     ACCOUNTS_FILE.write_text(json.dumps(acc, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def known_ids(exclude: Path | None = None) -> dict[int, Path]:
+    """Telegram user id -> session file, for the accounts already added."""
+    labels = load_accounts()
+    out = {}
+    for f in session_files():
+        if exclude and f.resolve() == exclude.resolve():
+            continue
+        m = re.search(r"id (\d+)$", labels.get(f.name, ""))
+        if m:
+            out[int(m.group(1))] = f
+    return out
+
+
+def free_session_path(name: str) -> Path:
+    """sessions/<name>.session, or <name>_N.session if taken."""
+    stem = re.split(r"[\\/]", name)[-1].removesuffix(".session").strip() or "account"
+    config.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    path = config.SESSIONS_DIR / f"{stem}.session"
+    n = 1
+    while path.exists():
+        path = config.SESSIONS_DIR / f"{stem}_{n}.session"
+        n += 1
+    return path
+
+
+def remove_session(path: Path):
+    for p in (path, Path(str(path) + "-journal")):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def parse_phones(text: str) -> tuple[list[str], list[str]]:
+    """Phone numbers from a message: one per line, or separated by , ; or a space before +."""
+    good, bad = [], []
+    for part in re.split(r"[\n,;]+|\s+(?=\+)", text):
+        if not part.strip():
+            continue
+        phone = "+" + re.sub(r"[^\d]", "", part)
+        if len(phone) < 9:
+            bad.append(part.strip())
+        elif phone not in good:
+            good.append(phone)
+    return good, bad
+
+
 def session_files() -> list[Path]:
     if not config.SESSIONS_DIR.exists():
         return []
@@ -169,6 +223,8 @@ class App:
         self.task: asyncio.Task | None = None
         self.stop_event = asyncio.Event()
         self.login: dict | None = None
+        self.bulk: dict | None = None       # phone numbers queued for login
+        self.add_lock = asyncio.Lock()      # uploaded files are checked one at a time
         self.pin: str | None = None
         self._sent: dict = {}
         self.fcfg = farm.load()
@@ -721,30 +777,123 @@ async def acc_screen(event, state, app: App, note=""):
         rows.append([(f"{mark}{account_label(f)}"[:60], f"acc:s:{n}")])
     if not files:
         lines.append("Аккаунтов пока нет.")
-    rows += [[("📱 Войти по номеру", "acc:login")], [("📎 Загрузить .session", "acc:file")], BACK]
+    rows += [[("📱 Войти по номеру (можно несколько)", "acc:login")],
+             [("📎 Загрузить .session / .zip", "acc:file")], BACK]
     await show(event, state, "\n".join(lines).strip(), kb(*rows))
 
 
-def keypad(code: str) -> InlineKeyboardMarkup:
+def cancel_row(lg: dict | None) -> list:
+    """✖ Cancel, plus ⏭ Skip while logging in to several numbers."""
+    row = [("✖ Отмена", "lg:cancel")]
+    if lg and lg.get("total", 1) > 1:
+        row.insert(0, ("⏭ Пропустить", "lg:skip"))
+    return row
+
+
+def keypad(lg: dict) -> InlineKeyboardMarkup:
     d = [(str(i), f"kp:{i}") for i in range(10)]
     return kb(d[1:4], d[4:7], d[7:10], [("⌫", "kp:back"), d[0], ("✅ Готово", "kp:ok")],
-              [("✖ Отмена", "lg:cancel")])
+              cancel_row(lg))
 
 
-def code_text(code: str, note="") -> str:
+def login_head(lg: dict) -> str:
+    if lg.get("total", 1) > 1:
+        return f"📱 Аккаунт {lg['pos']} из {lg['total']}: <code>{esc(lg['phone'])}</code>\n\n"
+    return ""
+
+
+def code_text(lg: dict, note="") -> str:
+    code = lg["code"]
     shown = " ".join(code) + " _" * max(0, 5 - len(code))
-    return ((note + "\n\n") if note else "") + (
+    return ((note + "\n\n") if note else "") + login_head(lg) + (
         "🔐 Telegram прислал код входа (в чат «Telegram» на телефоне или ПК).\n"
         "Набери его <b>кнопками ниже</b> — не отправляй сообщением: если код попадёт в чат, "
         "Telegram его заблокирует.\n\n"
         f"Код: <code>{shown}</code>")
 
 
-async def finish_login(event, state, app: App, path: Path, me):
+def summary(lines: list[str], limit=40) -> str:
+    if len(lines) > limit:
+        return "\n".join(lines[:limit] + [f"…и ещё {len(lines) - limit}"])
+    return "\n".join(lines)
+
+
+async def add_logged_in(app: App, path: Path, me):
+    """A phone login succeeded: remember the account; make it active if it was the only
+    number entered or there is no active account yet."""
     save_account(path, me)
-    await switch_account(app, path)
-    await acc_screen(event, state, app, f"✅ Вошёл: <b>{esc(account_label(path))}</b>. "
-                                        "Аккаунт сделан активным.")
+    b = app.bulk
+    line = f"✅ Вошёл: <b>{esc(account_label(path))}</b>"
+    if not current_session() or not b or b["total"] == 1:
+        await switch_account(app, path)
+        line += ". Аккаунт сделан активным."
+    if b:
+        b["results"].append(line)
+
+
+def login_failed(app: App, phone: str, why: str):
+    if app.bulk:
+        app.bulk["results"].append(f"❌ <code>{esc(phone)}</code>: {why}")
+
+
+async def next_login(event, state, app: App):
+    """Log in to the next queued phone number; a summary on the accounts screen at the end."""
+    b = app.bulk
+    while b and b["queue"]:
+        phone = b["queue"].pop(0)
+        path = config.SESSIONS_DIR / f"{phone.lstrip('+')}.session"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existed = path.exists()
+        client = _client(str(path), os.getenv("API_ID"), os.getenv("API_HASH"), os.getenv("MRKT_PROXY"))
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                await client.disconnect()
+                await add_logged_in(app, path, me)
+                continue
+            sent = await client.send_code_request(phone)
+        except Exception as e:
+            await client.disconnect()
+            if not existed:
+                remove_session(path)
+            if isinstance(e, tg_errors.PhoneNumberInvalidError):
+                if b["total"] == 1:     # the only number: let them retype it
+                    app.bulk = None
+                    await state.set_state(St.phone)
+                    return await show(event, state, "❌ Telegram не принял номер. Пример: "
+                                                    "<code>+79991234567</code>", kb([("✖ Отмена", "acc")]))
+                login_failed(app, phone, "Telegram не принял номер.")
+            elif isinstance(e, tg_errors.FloodWaitError):
+                login_failed(app, phone, f"Telegram просит подождать {e.seconds} с перед новой попыткой.")
+            elif "api_id" in str(e).lower():
+                login_failed(app, phone, f"не удалось отправить код: {esc(e)}\n"
+                                         "Проверь API_ID/API_HASH: <code>start.bat setup</code>.")
+                b["queue"].clear()      # the same for every number
+            else:
+                login_failed(app, phone, f"не удалось отправить код: {esc(e)}")
+            continue
+        app.login = {"client": client, "phone": phone, "hash": sent.phone_code_hash, "path": path,
+                     "code": "", "pos": b["total"] - len(b["queue"]), "total": b["total"]}
+        await state.set_state(St.code)
+        return await show(event, state, code_text(app.login), keypad(app.login))
+    await finish_bulk(event, state, app)
+
+
+async def finish_bulk(event, state, app: App, note=""):
+    b, app.bulk = app.bulk, None
+    await state.set_state(None)
+    lines = [note] if note else []
+    if b and b["results"]:
+        if b["total"] > 1:
+            lines.append("<b>Добавление аккаунтов:</b>")
+        lines.append(summary(b["results"]))
+    await acc_screen(event, state, app, "\n".join(lines))
+
+
+async def abort_login(app: App):
+    app.bulk = None
+    await drop_login(app)
 
 
 async def switch_account(app: App, path: Path):
@@ -765,11 +914,7 @@ async def drop_login(app: App, remove_file=True):
     except Exception:
         pass
     if remove_file and not lg.get("done"):
-        for p in (lg["path"], Path(str(lg["path"]) + "-journal")):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        remove_session(lg["path"])
 
 
 # ── handlers ─────────────────────────────────────────────────────────────────
@@ -811,14 +956,14 @@ def admin_router() -> Router:
     # navigation
     @r.message(CommandStart())
     async def start(msg: Message, state: FSMContext, app: App):
-        await drop_login(app)
+        await abort_login(app)
         await state.clear()
         await main_screen(msg, state, app)
 
     @r.callback_query(F.data == "m")
     async def menu(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
-        await drop_login(app)
+        await abort_login(app)
         await main_screen(cb, state, app)
 
     @r.callback_query(F.data == "noop")
@@ -1352,7 +1497,7 @@ def admin_router() -> Router:
     @r.callback_query(F.data == "acc")
     async def accounts(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
-        await drop_login(app)
+        await abort_login(app)
         await acc_screen(cb, state, app)
 
     @r.callback_query(F.data.startswith("acc:s:"))
@@ -1399,58 +1544,31 @@ def admin_router() -> Router:
                 await app.stop_autobid(cancel_orders=False)
             config.save_env({"MRKT_SESSION": None})
             app.reset_client()
-        for p in (f, Path(str(f) + "-journal")):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        remove_session(f)
         await acc_screen(cb, state, app, "🗑 Сессия удалена.")
 
     @r.callback_query(F.data == "acc:login")
     async def login_start(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
-        await drop_login(app)
+        await abort_login(app)
         await state.set_state(St.phone)
         await show(cb, state, "📱 Отправь номер телефона аккаунта, с которого будут ставиться ордера, "
-                              "в международном формате: <code>+79991234567</code>",
+                              "в международном формате: <code>+79991234567</code>\n\n"
+                              "Можно сразу несколько — каждый с новой строки:\n"
+                              "<code>+79991234567\n+79997654321</code>\n"
+                              "Бот будет входить в них по очереди, код для каждого набираешь кнопками.",
                    kb([("✖ Отмена", "acc")]))
 
     @r.message(St.phone, F.text)
     async def login_phone(msg: Message, state: FSMContext, app: App):
-        phone = re.sub(r"[^\d+]", "", msg.text)
-        if not phone.startswith("+"):
-            phone = "+" + phone
-        if len(phone) < 9:
-            return await show(msg, state, "❌ Похоже, номер неполный. Пример: <code>+79991234567</code>",
-                              kb([("✖ Отмена", "acc")]))
-        path = config.SESSIONS_DIR / f"{phone.lstrip('+')}.session"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        client = _client(str(path), os.getenv("API_ID"), os.getenv("API_HASH"), os.getenv("MRKT_PROXY"))
-        try:
-            await client.connect()
-            if await client.is_user_authorized():
-                me = await client.get_me()
-                await client.disconnect()
-                await state.set_state(None)
-                return await finish_login(msg, state, app, path, me)
-            sent = await client.send_code_request(phone)
-        except tg_errors.PhoneNumberInvalidError:
-            await client.disconnect()
-            return await show(msg, state, "❌ Telegram не принял номер. Пример: <code>+79991234567</code>",
-                              kb([("✖ Отмена", "acc")]))
-        except tg_errors.FloodWaitError as e:
-            await client.disconnect()
-            await state.set_state(None)
-            return await acc_screen(msg, state, app, f"❌ Telegram просит подождать {e.seconds} с перед новой попыткой.")
-        except Exception as e:
-            await client.disconnect()
-            await state.set_state(None)
-            hint = "\nПроверь API_ID/API_HASH: <code>start.bat setup</code>." if "api_id" in str(e).lower() else ""
-            return await acc_screen(msg, state, app, f"❌ Не удалось отправить код: {esc(e)}{hint}")
-        app.login = {"client": client, "phone": phone, "hash": sent.phone_code_hash,
-                     "path": path, "code": ""}
-        await state.set_state(St.code)
-        await show(msg, state, code_text(""), keypad(""))
+        phones, bad = parse_phones(msg.text)
+        if bad or not phones:
+            shown = ", ".join(f"<code>{esc(x)}</code>" for x in bad[:5])
+            return await show(msg, state, "❌ Похоже, номер неполный" + (f": {shown}" if shown else "")
+                              + ". Пример: <code>+79991234567</code>", kb([("✖ Отмена", "acc")]))
+        await abort_login(app)
+        app.bulk = {"queue": phones, "total": len(phones), "results": []}
+        await next_login(msg, state, app)
 
     @r.callback_query(F.data.startswith("kp:"))
     async def login_keypad(cb: CallbackQuery, state: FSMContext, app: App):
@@ -1472,27 +1590,33 @@ def admin_router() -> Router:
                 await lg["client"].sign_in(lg["phone"], lg["code"], phone_code_hash=lg["hash"])
             except tg_errors.PhoneCodeInvalidError:
                 lg["code"] = ""
-                return await show(cb, state, code_text("", "❌ Неверный код, набери ещё раз."), keypad(""))
+                return await show(cb, state, code_text(lg, "❌ Неверный код, набери ещё раз."), keypad(lg))
             except tg_errors.PhoneCodeExpiredError:
                 await drop_login(app)
-                await state.set_state(None)
-                return await acc_screen(cb, state, app, "❌ Код истёк. Нажми «Войти по номеру» ещё раз.")
+                if not app.bulk or app.bulk["total"] == 1:
+                    app.bulk = None
+                    await state.set_state(None)
+                    return await acc_screen(cb, state, app, "❌ Код истёк. Нажми «Войти по номеру» ещё раз.")
+                login_failed(app, lg["phone"], "код истёк.")
+                return await next_login(cb, state, app)
             except tg_errors.SessionPasswordNeededError:
                 await state.set_state(St.password)
-                return await show(cb, state, "🔑 На аккаунте включён облачный пароль (2FA).\n"
+                return await show(cb, state, login_head(lg) + "🔑 На аккаунте включён облачный пароль (2FA).\n"
                                              "Отправь его сообщением — я сразу удалю его из чата.",
-                                  kb([("✖ Отмена", "lg:cancel")]))
+                                  kb(cancel_row(lg)))
             return await login_done(cb, state, app)
         await cb.answer()
-        await show(cb, state, code_text(lg["code"]), keypad(lg["code"]))
+        await show(cb, state, code_text(lg), keypad(lg))
 
     async def login_done(event, state, app: App):
         lg = app.login
         me = await lg["client"].get_me()
         lg["done"] = True
         await drop_login(app, remove_file=False)
-        await state.set_state(None)
-        await finish_login(event, state, app, lg["path"], me)
+        if app.bulk is None:
+            app.bulk = {"queue": [], "total": 1, "results": []}
+        await add_logged_in(app, lg["path"], me)
+        await next_login(event, state, app)
 
     @r.message(St.password, F.text)
     async def login_password(msg: Message, state: FSMContext, app: App):
@@ -1507,7 +1631,8 @@ def admin_router() -> Router:
         try:
             await lg["client"].sign_in(password=pw)
         except tg_errors.PasswordHashInvalidError:
-            return await show(msg, state, "❌ Неверный пароль. Отправь ещё раз.", kb([("✖ Отмена", "lg:cancel")]))
+            return await show(msg, state, login_head(lg) + "❌ Неверный пароль. Отправь ещё раз.",
+                              kb(cancel_row(lg)))
         await login_done(msg, state, app)
 
     @r.message(St.code)
@@ -1516,38 +1641,50 @@ def admin_router() -> Router:
             await msg.delete()
         except Exception:
             pass
+        lg = app.login
         await drop_login(app)
-        await acc_screen(msg, state, app, "⚠️ Код нельзя отправлять сообщением — Telegram сразу "
-                                          "блокирует такой код. Нажми «Войти по номеру» заново "
-                                          "и набери новый код кнопками.")
+        warn = ("⚠️ Код нельзя отправлять сообщением — Telegram сразу блокирует такой код. "
+                "Нажми «Войти по номеру» заново и набери новый код кнопками.")
+        if lg and app.bulk and app.bulk["total"] > 1:
+            login_failed(app, lg["phone"], "код отправлен сообщением, Telegram его заблокировал.")
+            return await next_login(msg, state, app)
+        app.bulk = None
+        await acc_screen(msg, state, app, warn)
+
+    @r.callback_query(F.data == "lg:skip")
+    async def login_skip(cb: CallbackQuery, state: FSMContext, app: App):
+        await cb.answer()
+        lg = app.login
+        await drop_login(app)
+        if lg and app.bulk:
+            app.bulk["results"].append(f"⏭ <code>{esc(lg['phone'])}</code>: пропущен.")
+        await next_login(cb, state, app)
 
     @r.callback_query(F.data == "lg:cancel")
     async def login_cancel(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
         await drop_login(app)
-        await acc_screen(cb, state, app, "Вход отменён.")
+        await finish_bulk(cb, state, app, "Вход отменён.")
+
+    # uploading sessions: one file, several at once, or a .zip of them
+    def upload_text(results: list[str]) -> str:
+        head = ("📎 Отправь файлы сессий Telethon (<code>.session</code>) документами — можно "
+                "выделить сразу несколько — или один <code>.zip</code>-архив с ними.")
+        if not results:
+            return head
+        return head + "\n\n<b>Загружено:</b>\n" + summary(results, 30) + \
+            "\n\nМожно прислать ещё или нажать «Готово»."
 
     @r.callback_query(F.data == "acc:file")
     async def upload_start(cb: CallbackQuery, state: FSMContext, app: App):
         await cb.answer()
+        await abort_login(app)
         await state.set_state(St.upload)
-        await show(cb, state, "📎 Отправь файл сессии Telethon (<code>.session</code>) документом.",
-                   kb([("✖ Отмена", "acc")]))
+        await state.update_data(uploaded=[])
+        await show(cb, state, upload_text([]), kb([("« Назад", "acc")]))
 
-    @r.message(St.upload, F.document)
-    async def upload(msg: Message, state: FSMContext, app: App):
-        doc = msg.document
-        name = Path(doc.file_name or "account.session").name
-        if not name.endswith(".session") or (doc.file_size or 0) > 5_000_000:
-            return await show(msg, state, "❌ Нужен файл с расширением <code>.session</code>.",
-                              kb([("✖ Отмена", "acc")]))
-        config.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        path = config.SESSIONS_DIR / name
-        n = 1
-        while path.exists():
-            path = config.SESSIONS_DIR / f"{Path(name).stem}_{n}.session"
-            n += 1
-        await msg.bot.download(doc, destination=path)
+    async def check_session(path: Path, name: str) -> tuple[bool, str]:
+        """Keep a saved .session if it is a logged-in account not added yet."""
         try:
             me = await session_user(str(path), os.getenv("API_ID"), os.getenv("API_HASH"),
                                     os.getenv("MRKT_PROXY"))
@@ -1556,13 +1693,75 @@ def admin_router() -> Router:
         else:
             err = None
         if not me:
-            path.unlink(missing_ok=True)
-            reason = f": {esc(err)}" if err else " — сессия не авторизована."
-            await state.set_state(None)
-            return await acc_screen(msg, state, app, f"❌ Не получилось войти по этому файлу{reason}\n"
-                                                     "Нужна сессия Telethon (Pyrogram не подойдёт).")
-        await state.set_state(None)
-        await finish_login(msg, state, app, path, me)
+            remove_session(path)
+            why = esc(err) if err else "сессия не авторизована (нужна Telethon, Pyrogram не подойдёт)"
+            return False, f"❌ {esc(name)}: {why}"
+        dup = known_ids(exclude=path).get(me.id)
+        if dup:
+            remove_session(path)
+            return False, f"↩️ {esc(name)}: уже добавлен — {esc(account_label(dup))}"
+        save_account(path, me)
+        return True, f"✅ {esc(account_label(path))}"
+
+    async def add_files(msg: Message) -> tuple[list[Path], list[str]]:
+        doc = msg.document
+        name = re.split(r"[\\/]", doc.file_name or "account.session")[-1]
+        size = doc.file_size or 0
+        added, lines = [], []
+        if name.lower().endswith(".session"):
+            if size > SESSION_MAX:
+                return [], [f"❌ {esc(name)}: файл слишком большой для сессии."]
+            path = free_session_path(name)
+            await msg.bot.download(doc, destination=path)
+            ok, line = await check_session(path, name)
+            return ([path] if ok else []), [line]
+        if not name.lower().endswith(".zip"):
+            return [], [f"❌ {esc(name)}: нужен файл <code>.session</code> или <code>.zip</code>."]
+        if size > ZIP_MAX:
+            return [], [f"❌ {esc(name)}: архив больше 20 МБ — бот не может его скачать."]
+        buf = io.BytesIO()
+        await msg.bot.download(doc, destination=buf)
+        try:
+            zf = zipfile.ZipFile(buf)
+            members = [i for i in zf.infolist() if not i.is_dir()
+                       and i.filename.lower().endswith(".session") and "__MACOSX" not in i.filename]
+        except (zipfile.BadZipFile, OSError) as e:
+            return [], [f"❌ {esc(name)}: не удалось открыть архив ({esc(e)})."]
+        if not members:
+            return [], [f"❌ {esc(name)}: в архиве нет файлов <code>.session</code>."]
+        if len(members) > ZIP_FILES_MAX:
+            lines.append(f"⚠️ {esc(name)}: в архиве {len(members)} сессий, беру первые {ZIP_FILES_MAX}.")
+        for i in members[:ZIP_FILES_MAX]:
+            sname = re.split(r"[\\/]", i.filename)[-1]
+            if i.file_size > SESSION_MAX:
+                lines.append(f"❌ {esc(sname)}: файл слишком большой для сессии.")
+                continue
+            path = free_session_path(sname)
+            try:
+                path.write_bytes(zf.read(i))
+            except Exception as e:
+                remove_session(path)
+                lines.append(f"❌ {esc(sname)}: не удалось распаковать ({esc(e)}).")
+                continue
+            ok, line = await check_session(path, sname)
+            lines.append(line)
+            if ok:
+                added.append(path)
+        return added, lines
+
+    @r.message(St.upload, F.document)
+    @r.message(StateFilter(None), F.document)
+    async def upload(msg: Message, state: FSMContext, app: App):
+        # an album of files comes as separate messages handled at the same time
+        async with app.add_lock:
+            await state.set_state(St.upload)
+            added, lines = await add_files(msg)
+            if added and not current_session():
+                await switch_account(app, added[0])
+                lines.append(f"✅ Активный аккаунт: <b>{esc(account_label(added[0]))}</b>")
+            results = (await state.get_data()).get("uploaded", []) + lines
+            await state.update_data(uploaded=results)
+            await show(msg, state, upload_text(results), kb([("✅ Готово", "acc")]))
 
     # settings
     @r.callback_query(F.data == "set")
